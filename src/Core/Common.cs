@@ -19,7 +19,7 @@ static class Paths
     public static readonly string Data = PickData();
     public static readonly string Temp = Make(Path.Combine(Data, "temp"));
     public static readonly string Thumbs = Make(Path.Combine(Data, "thumbs"));
-    public static string Ffmpeg => Path.Combine(Root, "engine", "ffmpeg.exe");
+    public static string Ffmpeg = Path.Combine(Root, "engine", "ffmpeg.exe"); // the tests put a slow stand-in here
 
     static string Make(string p) { Directory.CreateDirectory(p); return p; }
 

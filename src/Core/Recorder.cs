@@ -22,34 +22,36 @@ sealed class Recorder
     public long CaptureMb { get { try { var p = proc; if (p == null) return 0; p.Refresh(); return p.PrivateMemorySize64 >> 20; } catch { return 0; } } }
     public event Action? Changed;
 
-    Thread? thread; volatile bool stop; volatile Process? proc; Settings s = new(); IntPtr monitor;
+    Thread? thread; volatile Process? proc; Settings s = new(); IntPtr monitor;
+    CancellationTokenSource run = new(); // every run has its own, so one that is slow to end can never carry on beside the next
     readonly ManualResetEventSlim wake = new();
-    string goodKey = "", goodName = "";
+    string goodKey = "", goodName = ""; static bool warm;
 
     void Set(RecState st, string err = "") { if (State == st && Error == err) return; State = st; Error = err; Changed?.Invoke(); }
+    void Show(RecState st, string err, CancellationToken stop) { if (!stop.IsCancellationRequested) Set(st, err); } // a run that was stopped has no say any more
 
     public void Start(Settings settings, IntPtr monitorHint)
     {
         Stop();
-        s = settings.Copy(); monitor = monitorHint; stop = false; wake.Reset();
+        s = settings.Copy(); monitor = monitorHint; wake.Reset(); run = new(); var stop = run.Token;
         Buffer.KeepSeconds = s.ClipSeconds + s.ExtraSeconds + 6;
-        thread = new Thread(Loop) { IsBackground = true, Name = "recorder", Priority = ThreadPriority.AboveNormal };
+        thread = new Thread(() => Loop(stop)) { IsBackground = true, Name = "recorder", Priority = ThreadPriority.AboveNormal };
         thread.Start();
     }
 
     public void Stop()
     {
-        stop = true; wake.Set(); Kill(); thread?.Join(5000); thread = null;
+        run.Cancel(); wake.Set(); Kill(proc); thread?.Join(5000); thread = null;
         Buffer.Clear(); Set(RecState.Off);
     }
 
-    void Kill() { try { proc?.Kill(); } catch { } }
+    static void Kill(Process? p) { try { p?.Kill(); } catch { } }
 
     /// The display setup changed: try again now instead of waiting out the current pause.
     public void Nudge() { if (State is RecState.Starting or RecState.Error) wake.Set(); }
 
     /// Returns early (and true) after Nudge or Stop.
-    bool Pause(int ms) { bool woken = wake.Wait(ms); if (woken && !stop) wake.Reset(); return woken; }
+    bool Pause(int ms, CancellationToken stop) { bool woken = wake.Wait(ms); if (woken && !stop.IsCancellationRequested) wake.Reset(); return woken; }
 
     /// A buffer that would need more memory than Encore allows itself goes to disk, whatever the setting says.
     public static bool UsesDisk(Settings s, int bitrate)
@@ -99,15 +101,16 @@ sealed class Recorder
 
     /// GPU drivers disagree on the colour range/matrix their video scaler outputs and do not report it. Convert one white
     /// and one red patch and look at the result, so clips are tagged correctly on every PC.
-    static string GpuColor(DisplayInfo d)
+    static string GpuColor(DisplayInfo d, CancellationToken stop)
     {
         if (colors.TryGetValue(d.Gpu, out var known)) return known;
         string tmp = Path.Combine(Paths.Temp, Guid.NewGuid().ToString("N") + ".raw"), res = "range=tv:colorspace=bt709";
         try
         {
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(stop); limit.CancelAfter(30_000); // in case the graphics driver hangs
             var (code, err) = Ffmpeg.Run(new[] { "-loglevel", "error", "-init_hw_device", $"d3d11va=dx:{d.Adapter}", "-filter_hw_device", "dx", "-filter_complex",
                 "color=c=white:s=640x360[a];color=c=0xC8283C:s=640x360[b];[a][b]hstack,format=bgra,hwupload,scale_d3d11=640:360:format=nv12,hwdownload,format=nv12[v]",
-                "-map", "[v]", "-frames:v", "1", "-f", "rawvideo", "-y", tmp }).GetAwaiter().GetResult();
+                "-map", "[v]", "-frames:v", "1", "-f", "rawvideo", "-y", tmp }, null, limit.Token).GetAwaiter().GetResult();
             var b = code == 0 ? File.ReadAllBytes(tmp) : Array.Empty<byte>();
             if (b.Length < 640 * 360) { Log.Write("colour check failed: " + err.Trim()); return res; }
             int white = b[640 * 180 + 160], red = b[640 * 180 + 480]; bool full = white > 245;
@@ -115,20 +118,35 @@ sealed class Recorder
             res = $"range={(full ? "pc" : "tv")}:colorspace={(hd ? "bt709" : "smpte170m")}";
             Log.Write($"colour check on {d.Gpu}: white {white}, red {red} -> {res}");
         }
-        catch (Exception e) { Log.Write("colour check: " + e.Message); return res; } // not remembered, so the next start checks again
+        catch (Exception e) { if (!stop.IsCancellationRequested) Log.Write("colour check: " + e.Message); return res; } // not remembered, so the next start checks again
         finally { try { File.Delete(tmp); } catch { } }
         return colors[d.Gpu] = res;
     }
 
-    void Loop()
+    /// Right after extracting or updating, Windows' virus scanner reads all of ffmpeg before letting it run. That can take longer
+    /// than a stuck encoder is given, so get it over with before any encoder is judged.
+    void WarmUp(CancellationToken stop)
     {
-        int idx = 0, fails = 0, faults = 0, rounds = 0;
-        while (!stop)
+        if (warm) return; double t0 = Clock.Now;
+        try
+        {
+            var job = Ffmpeg.Run(new[] { "-loglevel", "error", "-f", "lavfi", "-i", "nullsrc=s=16x16:d=0.1", "-f", "null", "-" }, null, stop);
+            if (Task.WaitAny(new Task[] { job }, 3000) < 0) Show(RecState.Starting, "The first start takes a little longer", stop);
+            job.GetAwaiter().GetResult(); warm = true; if (Clock.Now - t0 > 3) Log.Write($"first start of ffmpeg took {Clock.Now - t0:F0} s");
+        }
+        catch (Exception e) { if (!stop.IsCancellationRequested) Log.Write("first start of ffmpeg: " + e.Message); }
+    }
+
+    void Loop(CancellationToken stop)
+    {
+        int idx = 0, fails = 0, faults = 0, rounds = 0; bool patient = false;
+        Show(RecState.Starting, "", stop); WarmUp(stop); Show(RecState.Starting, "", stop);
+        while (!stop.IsCancellationRequested)
         {
             try
             {
                 var d = Displays.Pick(s.Display, monitor);
-                if (d == null) { Set(RecState.Error, "No display found"); Pause(5000); continue; }
+                if (d == null) { Show(RecState.Error, "No display found", stop); Pause(5000, stop); continue; }
                 Display = d;
                 var (w, h) = Size = OutputSize(s.Height, d.W, d.H);
                 int rate = s.Bitrate(w, h);
@@ -141,43 +159,44 @@ sealed class Recorder
                 {
                     // Every encoder failed. Starting programs over and over would only stress a struggling driver, so slow down.
                     idx = 0; fails = 0; goodKey = "";
-                    Set(RecState.Error, "Screen capture could not start. Trying again."); if (Pause(Math.Min(60_000, 4000 << Math.Min(rounds++, 4)))) rounds = 0;
+                    Show(RecState.Error, "Screen capture could not start. Trying again.", stop); if (Pause(Math.Min(60_000, 4000 << Math.Min(rounds++, 4)), stop)) rounds = 0;
                     continue;
                 }
                 var cand = list[idx];
-                if (State is not (RecState.Running or RecState.Error)) Set(RecState.Starting);
-
-                var (frames, log, ran, capture) = RunOnce(d, cand, w, h, rate);
-                if (stop) return;
+                var (frames, log, ran, capture, stalled) = RunOnce(d, cand, w, h, rate, patient ? 30 : 11, stop);
+                if (stop.IsCancellationRequested) return;
                 Restarts++;
                 Log.Write($"capture ended after {ran:F1}s, {frames} frames, {cand.Name}: {log}");
                 if (frames > 0)
                 {
-                    goodKey = key; goodName = cand.Name; fails = ran > 5 ? 0 : fails + 1; faults = rounds = 0;
-                    Pause(fails == 0 ? 100 : fails <= 3 ? 400 * fails : Math.Min(30_000, 400 << Math.Min(fails - 1, 7)));
+                    goodKey = key; goodName = cand.Name; fails = ran > 5 ? 0 : fails + 1; faults = rounds = 0; patient = false;
+                    Pause(fails == 0 ? 100 : fails <= 3 ? 400 * fails : Math.Min(30_000, 400 << Math.Min(fails - 1, 7)), stop);
                 }
                 else
                 {
+                    // Neither a picture nor a complaint: more likely a very busy PC than a bad encoder. Give it more time once.
+                    if (stalled && !patient) { patient = true; continue; }
                     fails++;
                     // Capture failures (lock screen, UAC prompt, display switch) are temporary; encoder failures are not.
                     if (!capture || fails % 12 == 0) idx++;
-                    if (!capture) { Pause(100); continue; }
+                    if (!capture) { Pause(100, stop); continue; }
                     // Windows lets four programs record the screen at a time.
-                    Set(RecState.Starting, log.Contains("Too many open duplication") ? "Too many apps are recording the screen. Close one of them." : "Waiting for the display");
-                    if (Pause(++faults <= 3 ? 500 : Math.Min(15_000, 500 << Math.Min(faults - 3, 5)))) faults = 0;
+                    Show(RecState.Starting, log.Contains("Too many open duplication") ? "Too many apps are recording the screen. Close one of them." : "Waiting for the display", stop);
+                    if (Pause(++faults <= 3 ? 500 : Math.Min(15_000, 500 << Math.Min(faults - 3, 5)), stop)) faults = 0;
                 }
             }
-            catch (Exception e) { Log.Write("recorder: " + e); Set(RecState.Error, e.Message); Pause(5000); }
+            catch (Exception e) { if (stop.IsCancellationRequested) return; Log.Write("recorder: " + e); Show(RecState.Error, e.Message, stop); Pause(5000, stop); }
         }
     }
 
-    (long frames, string log, double ran, bool captureFault) RunOnce(DisplayInfo d, Candidate c, int w, int h, int rate)
+    (long frames, string log, double ran, bool captureFault, bool stalled) RunOnce(DisplayInfo d, Candidate c, int w, int h, int rate, double patience, CancellationToken stop)
     {
         string epoch = Clock.EpochUs().ToString(CultureInfo.InvariantCulture);
         // 1. Stamp frames with our own clock so audio lines up exactly, whatever the start-up delay was. The offset is a
         //    whole number of frames so that 2. the fps filter gets samples centred on its grid and outputs steady timing.
         // 3. Tag the colours the GPU really produced. 4. Load the 1 ms timer plugin (see native/encore_timer.c).
-        string tags = c.Filter.StartsWith("scale_d3d11") ? GpuColor(d) : "range=tv:colorspace=bt709";
+        string tags = c.Filter.StartsWith("scale_d3d11") ? GpuColor(d, stop) : "range=tv:colorspace=bt709";
+        if (stop.IsCancellationRequested) return default;
         string filter = $"ddagrab=output_idx={d.Output}:framerate={s.Fps}:draw_mouse={(s.ShowCursor ? 1 : 0)}," +
             $"setpts='if(eq(N,0),st(0,round((RTCTIME-{epoch})/1000000*{s.Fps})/{s.Fps}/TB),0)*0+PTS+ld(0)',fps={s.Fps}," +
             $"{c.Filter},setparams={tags}:color_primaries=bt709:color_trc=bt709[v];" +
@@ -188,10 +207,10 @@ sealed class Recorder
         args.AddRange(c.Opts);
         args.AddRange(new[] { "-muxdelay", "0", "-muxpreload", "0", "-flush_packets", "1", "-f", "mpegts", "pipe:1" });
 
-        double t0 = Clock.Now, last = t0 + 6; long f0 = Buffer.Frames; bool fault = false;
+        double t0 = Clock.Now, last = t0 + patience - 5; long f0 = Buffer.Frames; bool fault = false, stalled = false;
         var err = new Queue<string>();
         using var p = Ffmpeg.Start(args, false, true, true);
-        proc = p; if (stop) Kill();
+        proc = p; if (stop.IsCancellationRequested) Kill(p);
         p.ErrorDataReceived += (_, e) =>
         {
             if (e.Data == null) return;
@@ -203,22 +222,22 @@ sealed class Recorder
         };
         p.BeginErrorReadLine();
         Buffer.BeginSession($"{c.Encoder} {w}x{h} {s.Fps} {rate}");
-        using var dog = new Timer(_ => { if (Clock.Now - Volatile.Read(ref last) > 5) { Log.Write("capture stalled, restarting"); Kill(); } }, null, 1000, 1000);
+        using var dog = new Timer(_ => { if (Clock.Now - Volatile.Read(ref last) > 5) { stalled = true; Log.Write("capture stalled, restarting"); Kill(p); } }, null, 1000, 1000);
         var buf = new byte[188 * 512]; var so = p.StandardOutput.BaseStream; int n; bool announced = false;
         try
         {
-            while (!stop && (n = so.Read(buf, 0, buf.Length)) > 0)
+            while (!stop.IsCancellationRequested && (n = so.Read(buf, 0, buf.Length)) > 0)
             {
                 Buffer.Write(buf, n);
                 if (announced) { Volatile.Write(ref last, Clock.Now); continue; }
                 if (Buffer.Frames - f0 <= 2) continue;
                 announced = true; Volatile.Write(ref last, Clock.Now); Encoder = c.Name;
                 Log.Write($"recording {d.Device} on {d.Gpu} at {w}x{h} {s.Fps}fps {rate / 1e6:F1} Mbps, {c.Name}");
-                if (State == RecState.Running) Changed?.Invoke(); else Set(RecState.Running);
+                if (State == RecState.Running) Changed?.Invoke(); else Show(RecState.Running, "", stop);
             }
         }
         catch (IOException) { }
-        Kill(); p.WaitForExit(3000); proc = null;
-        lock (err) return (Buffer.Frames - f0, string.Join(" / ", err), Clock.Now - t0, fault);
+        Kill(p); p.WaitForExit(3000); if (proc == p) proc = null;
+        lock (err) return (Buffer.Frames - f0, string.Join(" / ", err), Clock.Now - t0, fault, stalled);
     }
 }

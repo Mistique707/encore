@@ -8,7 +8,7 @@ using Encore;
 /// Updates a make-believe Encore folder from a web server on this PC that can be told to misbehave.
 static class UpdateTests
 {
-    enum Fault { None, NoRange, Drop, Missing, Garbage }
+    enum Fault { None, NoRange, Drop, Missing, Garbage, Stall }
 
     sealed class Server : IDisposable
     {
@@ -21,7 +21,9 @@ static class UpdateTests
             if (path.EndsWith("update.json"))
             {
                 if (Fault == Fault.Missing) { r.StatusCode = 404; r.Close(); return; }
-                var j = Encoding.UTF8.GetBytes(Fault == Fault.Garbage ? "<html>oops" : Json); r.OutputStream.Write(j); r.Close(); return;
+                var j = Encoding.UTF8.GetBytes(Fault == Fault.Garbage ? "<html>oops" : Json); r.ContentLength64 = j.Length;
+                if (Fault == Fault.Stall) { r.OutputStream.Write(j, 0, j.Length / 2); r.OutputStream.Flush(); Thread.Sleep(6000); r.Abort(); return; }
+                r.OutputStream.Write(j); r.Close(); return;
             }
             // Like GitHub: the public address only points to where the file really is.
             if (path.StartsWith("/releases/")) { r.StatusCode = 302; r.RedirectLocation = "/files" + path; r.Close(); return; }
@@ -98,13 +100,34 @@ static class UpdateTests
         var off = Make(home: "http://localhost:48999/releases/latest/download/"); check(!await off.Check() && off.Problem.Contains("reach"), "being offline is no drama: " + off.Problem);
         using (var stop = new CancellationTokenSource(1)) { web.Fault = Fault.None; web.Json = Json("1.2.0", v2); await a.Check(); if (Directory.Exists(work)) Directory.Delete(work, true); bool cancelled = false; try { a.Download(a.Found!, changed, _ => stop.Cancel(), stop.Token); } catch (OperationCanceledException) { cancelled = true; } check(cancelled, "a download can be cancelled"); }
 
+        web.Fault = Fault.Stall; Updater.Patience = TimeSpan.FromSeconds(2); var w = System.Diagnostics.Stopwatch.StartNew(); bool any = await Make().Check(); check(!any && w.Elapsed.TotalSeconds < 4, $"a connection that falls silent half-way ends the check ({w.Elapsed.TotalSeconds:F1} s)");
+        Updater.Patience = TimeSpan.FromSeconds(20); web.Fault = Fault.None; check(await Make().Check(), "and the next check works again");
+
+        // 192.0.2.x is reserved for examples: nothing ever answers there. Some providers block one of GitHub's addresses just like that.
+        var ear = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0); ear.Start(); int port = ((IPEndPoint)ear.LocalEndpoint).Port;
+        async Task<string> Dial(int port, params IPAddress[] to)
+        {
+            w.Restart(); using var limit = new CancellationTokenSource(3000);
+            try { using var c = await Updater.Connect(to, port, limit.Token); return ((IPEndPoint)c.RemoteEndPoint!).Address.ToString(); } catch (Exception e) { return e is OperationCanceledException ? "gave up" : e.GetType().Name; }
+        }
+        IPAddress Ip(string a) => IPAddress.Parse(a); string to;
+        to = await Dial(port, Ip("127.0.0.1"), Ip("192.0.2.1")); check(to == "127.0.0.1" && w.Elapsed.TotalSeconds < 0.2, $"an address that works is used at once ({w.ElapsedMilliseconds} ms)");
+        to = await Dial(port, Ip("192.0.2.1"), Ip("192.0.2.2"), Ip("127.0.0.1")); check(to == "127.0.0.1" && w.Elapsed.TotalSeconds < 1, $"two dead addresses in front of it cost {w.ElapsedMilliseconds} ms");
+        to = await Dial(port, Ip("::1"), Ip("2001:db8::1"), Ip("2001:db8::2"), Ip("127.0.0.1")); check(to == "127.0.0.1" && w.Elapsed.TotalSeconds < 0.6, $"broken IPv6 costs {w.ElapsedMilliseconds} ms");
+        to = await Dial(port, Ip("192.0.2.1"), Ip("192.0.2.2")); check(to == "gave up" && w.Elapsed.TotalSeconds < 3.5, $"only dead addresses: {to} after {w.Elapsed.TotalSeconds:F1} s"); check(await Dial(port) == "SocketException", "no address at all is an ordinary error"); ear.Stop();
+
         if (args.Contains("github"))
         {
-            // The real server: reads two small files out of the published 1.0.0 zip.
-            using var http = new HttpClient(); http.DefaultRequestHeaders.UserAgent.ParseAdd("Encore"); string url = "https://github.com/Mistique707/encore/releases/download/v1.0.0/Encore-portable.zip";
-            using var head = await http.SendAsync(new HttpRequestMessage(HttpMethod.Get, url), HttpCompletionOption.ResponseHeadersRead); long size = head.Content.Headers.ContentLength!.Value; head.Dispose();
-            using var remote = new RemoteFile(http, url, size, CancellationToken.None); using var z = new ZipArchive(remote); var e = z.GetEntry("Encore/README.txt")!; remote.Expect(e.CompressedLength + 1024); using var r = new StreamReader(e.Open()); string text = r.ReadToEnd();
-            check(text.Length == e.Length && z.Entries.Count > 20, $"GitHub: read README.txt out of the real {size / 1_000_000} MB release with {remote.Received / 1000} KB of traffic");
+            // The real server through Encore's own connection, seen by a version 1.0.0.
+            foreach (var h in new[] { "github.com", "release-assets.githubusercontent.com" })
+                foreach (var a1 in await Dns.GetHostAddressesAsync(h))
+                {
+                    string alone = await Dial(443, a1); var others = (await Dns.GetHostAddressesAsync(h)).Where(x => !x.Equals(a1)); to = await Dial(443, others.Prepend(a1).ToArray());
+                    check(IPAddress.TryParse(to, out _) && w.Elapsed.TotalSeconds < 1.5, $"{h}: {a1} {(alone == "gave up" ? "does not answer from here" : "answers")}, connected to {to} in {w.ElapsedMilliseconds} ms");
+                }
+            var real = new Updater(root, work, new Version(1, 0, 0), Updater.Home); w.Restart(); bool found = await real.Check(); check(found && w.Elapsed.TotalSeconds < 10, $"GitHub: found {real.Found?.Version} in {w.Elapsed.TotalSeconds:F1} s {real.Problem}");
+            if (Directory.Exists(work)) Directory.Delete(work, true); w.Restart(); long bytes = found ? real.Download(real.Found!, new() { "README.txt", "app/Encore.dll" }, _ => { }, CancellationToken.None) : 0;
+            check(bytes is > 0 and < 3_000_000 && w.Elapsed.TotalSeconds < 15, $"GitHub: two files out of the real {real.Found?.ZipSize / 1_000_000} MB zip, verified, with {bytes / 1000} KB of traffic in {w.Elapsed.TotalSeconds:F1} s");
         }
         Directory.Delete(dir, true);
     }

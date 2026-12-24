@@ -3,7 +3,17 @@ using System.Drawing;
 using System.Windows.Forms;
 using Encore;
 
-// Usage: EncoreTests units|games|memory|voice|discord|discord-real|update|capture [args]
+// Usage: EncoreTests units|games|memory|voice|say|words|discord|discord-real|update|pause|slow|handles|stress|soak|capture [args]
+// Standing in for ffmpeg on a slow PC (see "slow" below). The plan has lines like "ddagrab 14000": wait that many ms once, or every
+// time with "always" behind it, when the word is in the arguments. Then it runs the real ffmpeg.
+if (Environment.GetEnvironmentVariable("ENCORE_SLOW") is { Length: > 0 } script)
+{
+    var lines = File.ReadAllLines(script).ToList(); int hit = lines.FindIndex(l => args.Any(a => a.Contains(l.Split(' ')[0])));
+    if (hit >= 0) { var l = lines[hit].Split(' '); if (l.Length < 3) { lines.RemoveAt(hit); File.WriteAllLines(script, lines); } Thread.Sleep(int.Parse(l[1])); }
+    using var real = Ffmpeg.Start(args, false, true, true); _ = real.StandardError.BaseStream.CopyToAsync(Console.OpenStandardError());
+    try { real.StandardOutput.BaseStream.CopyTo(Console.OpenStandardOutput()); } catch (IOException) { } real.WaitForExit(); return real.ExitCode;
+}
+
 int bad = 0;
 void Check(bool ok, string what) { Console.WriteLine($"{(ok ? "PASS" : "FAIL")}  {what}"); if (!ok) bad++; }
 string mode = args.Length > 0 ? args[0] : "units";
@@ -65,6 +75,13 @@ if (mode == "units")
 
     // ---- microphones that only pretend to be one
     Check(new[] { "Microphone (Steam Streaming Microphone)", "Microphone (Oculus Virtual Audio Device)" }.All(AudioSource.IsStreamingStandIn) && !new[] { "Headset Microphone (Razer BlackShark V2 HS USB)", "Microphone Array (Realtek(R) Audio)", "Microphone (NVIDIA Broadcast)", "CABLE Output (VB-Audio Virtual Cable)", "Microphone (Voicemod Virtual Audio Device (WDM))" }.Any(AudioSource.IsStreamingStandIn), "streaming stand-ins are never used as a microphone, real and voice-changer ones are");
+    // Games from no store are recognised by the files next to them. Ordinary programs must not be.
+    string box = Path.Combine(Paths.Temp, "box");
+    string Put(string exe, params string[] beside) { var p = Path.Combine(box, exe); foreach (var f in beside.Select(b => Path.Combine(Path.GetDirectoryName(p)!, b)).Append(p)) { Directory.CreateDirectory(Path.GetDirectoryName(f)!); File.WriteAllText(f, ""); } return p; }
+    var games = new[] { Put(@"VODKA\vodka.exe", "SDL3.dll", @"D3D12\D3D12Core.dll"), Put(@"One\Cool Game.exe", "UnityPlayer.dll"), Put(@"Two\Two\Binaries\Win64\Two-Win64-Shipping.exe"), Put(@"Three\three.exe", "three.pck"), Put(@"Four\four.exe", "bink2w64.dll"), Put(@"Five\five.exe", "data.win"), Put(@"Six\six.exe", @"six_Data\level0") };
+    var others = new[] { Put(@"Player\player.exe", "libvlc.dll", "avcodec-62.dll", "swscale-9.dll"), Put(@"Chat\chat.exe", "ffmpeg.dll", "d3dcompiler_47.dll", "vk_swiftshader.dll", "libGLESv2.dll", "resources.pak"), Put(@"Office\office.exe", "mso.dll", "msvcp140.dll", "concrt140.dll") };
+    Check(games.All(GameDetector.HasGameFiles), "games from no store: " + string.Join(", ", games.Select(GameDetector.NiceName))); Check(!others.Any(GameDetector.HasGameFiles), "players, chat and office programs are not games");
+    Check(GameDetector.NiceName(games[0]) == "VODKA" && GameDetector.NiceName(games[2]) == "Two" && GameDetector.NiceName(Put(@"stuff\balatro.exe")) == "Balatro" && GameDetector.NiceName(Put(@"Games\hue\start.exe")) == "Hue" && GameDetector.NiceName(games[1]) == "Cool Game", "names without any label"); Directory.Delete(box, true);
     foreach (var m in AudioSource.List(false)) Console.WriteLine($"      microphone: {m.Name}{(AudioSource.IsStreamingStandIn(m.Name) ? "  (left alone)" : "")}");
 
     // ---- update file
@@ -82,6 +99,11 @@ else if (mode == "games")
     using var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"System\GameConfigStore\Children")!;
     foreach (var p in k.GetSubKeyNames().Select(n => { using var c = k.OpenSubKey(n); return c?.GetValue("MatchedExeFullPath") as string ?? ""; }).Where(x => x != "").Distinct().Order())
         Console.WriteLine($"{(File.Exists(p) ? " " : "-")} {GameDetector.NiceName(p),-42} {p}");
+}
+else if (mode == "now")
+{
+    // Which game does Encore see on this PC at this moment?
+    var g = new GameDetector(); for (int i = 0; i < 20; i++) { if (g.Poll(new Settings())) Console.WriteLine($"{DateTime.Now:HH:mm:ss} {(g.Current is { } c ? $"{c.Name}  ({(c.Sure ? "a game, shown on Discord" : "some full-screen program, not shown")})  {c.Exe}" : "no game")}"); Thread.Sleep(500); }
 }
 else if (mode == "memory")
 {
@@ -193,9 +215,10 @@ else if (mode == "handles")
 {
     // Everything that runs every second or two, for a minute. Whatever it opens has to be closed again, not left for later.
     var s = new Settings { BufferOn = args.Contains("capture") }; using var e = new Engine(s); e.Start(); var me = Process.GetCurrentProcess(); int Count() { me.Refresh(); return me.HandleCount; }
-    Thread.Sleep(15_000); int before = Count(), low = int.MaxValue; for (int i = 0; i < 5; i++) { Thread.Sleep(10_000); Console.WriteLine($"      handles {before} -> {Count()}"); }
-    for (int i = 0; i < 20; i++) { low = Math.Min(low, Count()); Thread.Sleep(50); }
-    Check(low - before < 10, $"open handles stay level ({before} -> {low} in 50 s)");
+    // A busy PC may give the program a few more threads at the start, once. What matters is that the number does not keep climbing.
+    int Low() { int n = int.MaxValue; for (int i = 0; i < 20; i++) { n = Math.Min(n, Count()); Thread.Sleep(50); } return n; }
+    Thread.Sleep(15_000); var seen = new List<int> { Low() }; for (int i = 0; i < 5; i++) { Thread.Sleep(9_000); seen.Add(Low()); }
+    Check(seen[5] - seen[2] < 6, $"open handles stay level ({string.Join(", ", seen)}, one every 10 s)");
 }
 else if (mode == "stress")
 {
@@ -216,6 +239,48 @@ else if (mode == "stress")
     // The hotkey arrives on the UI thread. When someone quits right after it, that thread stands still until the clip is saved.
     int n = saved; double waited = 0; var ui = new Thread(() => { SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext()); e.Trigger(Clock.Now); double t = Clock.Now; while (e.Pending > 0 && Clock.Now - t < 20) Thread.Sleep(50); waited = Clock.Now - t; });
     ui.SetApartmentState(ApartmentState.STA); ui.Start(); ui.Join(); e.Dispose(); Check(saved == n + 1 && waited < 15, $"a clip taken just before quitting is saved ({waited:F1} s)");
+}
+else if (mode == "slow")
+{
+    // Right after extracting, a slow PC can need half a minute to start ffmpeg, because the virus scanner reads it first.
+    string plan = Path.Combine(Paths.Data, "slow.txt"); Environment.SetEnvironmentVariable("ENCORE_SLOW", plan); Paths.Ffmpeg = Environment.ProcessPath!;
+    bool Until(Func<bool> f, double sec) { double t = Clock.Now; while (Clock.Now - t < sec) { if (f()) return true; Thread.Sleep(20); } return f(); }
+    int Captures() => Process.GetProcessesByName("ffmpeg").Count(p => { try { return p.MainModule!.FileName.StartsWith(Paths.Root, StringComparison.OrdinalIgnoreCase); } catch { return false; } });
+    void Case(string what, string slow, Action<Engine, Settings> test)
+    {
+        // A program that has just been started for the first time.
+        const System.Reflection.BindingFlags S = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+        typeof(Recorder).GetField("warm", S)!.SetValue(null, false); ((Dictionary<string, string>)typeof(Recorder).GetField("colors", S)!.GetValue(null)!).Clear();
+        File.WriteAllText(plan, slow); Console.WriteLine(what); var s = new Settings { ClipSeconds = 15, Voice = false, MicAudio = false, PcAudio = false }; using (var e = new Engine(s)) { e.Start(); test(e, s); } Until(() => Captures() == 0, 5);
+    }
+    string best = ""; double t0 = Clock.Now;
+    Case("nothing slow", "", (e, s) => { Until(() => e.Buffering, 20); best = e.Recorder.Encoder; Check(best != "" && e.Recorder.Restarts == 0, $"      records after {Clock.Now - t0:F1} s with {best}"); });
+    if (args.Contains("hang"))
+    {
+        t0 = Clock.Now; Case("the best encoder hangs for good", (best == "NVENC" ? "_nvenc" : best.StartsWith("AMD") ? "_amf" : "_qsv") + " 100000 always", (e, s) =>
+        { Until(() => e.Buffering, 80); Check(e.Buffering && e.Recorder.Encoder != best, $"      records after {Clock.Now - t0:F0} s with {e.Recorder.Encoder} instead"); });
+    }
+    else
+    {
+        t0 = Clock.Now; Case("the first start takes 14 s", "nullsrc 14000", (e, s) =>
+        {
+            Check(Until(() => e.Recorder.Error.Contains("first start"), 5), $"      after {Clock.Now - t0:F0} s it says: {e.Recorder.Error}");
+            Check(Until(() => e.Buffering, 25) && e.Recorder.Encoder == best && e.Recorder.Restarts == 0 && e.Recorder.Error == "", $"      records after {Clock.Now - t0:F0} s with {e.Recorder.Encoder}, {e.Recorder.Restarts} restarts");
+        });
+        t0 = Clock.Now; Case("the PC is so busy that recording itself takes 14 s to start", "ddagrab 14000", (e, s) =>
+            Check(Until(() => e.Buffering, 40) && e.Recorder.Encoder == best && e.Recorder.Restarts == 1, $"      records after {Clock.Now - t0:F0} s, still with {e.Recorder.Encoder}, {e.Recorder.Restarts} restart"));
+        Case("turned off during a slow first start", "nullsrc 14000", (e, s) =>
+        {
+            Thread.Sleep(1500); s = s.Copy(); s.BufferOn = false; double t = Clock.Now; e.Apply(s); double took = Clock.Now - t; Thread.Sleep(2500);
+            Check(took < 1 && e.Recorder.State == RecState.Off && e.Recorder.Error == "" && Captures() == 0, $"      off at once ({took:F2} s) and stays off");
+        });
+        Case("a setting changed during a slow first start", "nullsrc 14000", (e, s) =>
+        {
+            Thread.Sleep(1500); s = s.Copy(); s.Fps = 30; double t = Clock.Now; e.Apply(s); double took = Clock.Now - t; bool up = Until(() => e.Buffering, 15); Thread.Sleep(2500); long f = e.Recorder.Buffer.Frames; Thread.Sleep(2000); double fps = (e.Recorder.Buffer.Frames - f) / 2.0;
+            Check(took < 1 && up && Captures() == 1 && fps is > 27 and < 33, $"      one recording, with the new setting ({fps:F0} fps, {Captures()} capture)");
+        });
+    }
+    File.Delete(plan);
 }
 else if (mode == "pause")
 {

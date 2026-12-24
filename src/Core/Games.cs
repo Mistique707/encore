@@ -37,7 +37,8 @@ sealed partial class GameDetector
         "obs64","obs32","medal","encore","steam","steamwebhelper","battle.net","eadesktop","riot client","riotclientux","riotclientservices","leagueclient","leagueclientux","leagueclientuxrender","galaxyclient",
         "mstsc","anydesk","teamviewer","parsecd","lockapp","logonui","searchhost","startmenuexperiencehost","shellexperiencehost","applicationframehost","textinputhost",
         "snippingtool","screenclippinghost","nvidia share","nvidia overlay","nvidia app","taskmgr","whatsapp","telegram","unity","unity hub","blender","robloxstudiobeta",
-        "wallpaper32","wallpaper64","ui32","ui64","losslessscaling","soundpad","aseprite","vrmonitor","vrserver","vrstartup","vrcompositor","steamvr_room_setup","steamtours"
+        "wallpaper32","wallpaper64","ui32","ui64","losslessscaling","soundpad","aseprite","vrmonitor","vrserver","vrstartup","vrcompositor","steamvr_room_setup","steamtours",
+        "unrealeditor","ue4editor","godot","plex","plex htpc","jellyfinmediaplayer","kodi","stremio","moonlight","steamlink","scrcpy","playnite.fullscreenapp","playnite.desktopapp","resolve","krita"
     };
     [GeneratedRegex("launcher|crash(report|handl|pad|dump|send|client|mon)|errorreport|bugreport|updater|^setup|setup$|^install|installer|uninst|redist|webhelper|easyanticheat|battleye", RegexOptions.IgnoreCase)] private static partial Regex Tool();
     static readonly string[] GameFolders = { @"\steamapps\common\", @"\epic games\", @"\riot games\", @"\xboxgames\", @"\ubisoft game launcher\games\", @"\gog galaxy\games\", @"\gog games\", @"\ea games\", @"\origin games\", @"\rockstar games\", @"\roblox\versions\", @"\battlestate games\", @"\hoyoplay\games\" };
@@ -82,6 +83,7 @@ sealed partial class GameDetector
         s = Regex.Replace(s, @"[™®©]|\s*[\[(][^\])]*[\])]\s*$", "").Replace('_', ' ').Trim();
         return s.Length > 60 ? s[..60].Trim() : s;
     }
+    static string Capital(string s) => s != "" && !s.Any(char.IsUpper) ? char.ToUpper(s[0]) + s[1..] : s;
     static string Split(string s) => s.Contains(' ') || s.Contains('_') ? s : Joint().Replace(s, " "); // "DeadIsland2" -> "Dead Island 2"
 
     public static string NiceName(string path)
@@ -95,8 +97,10 @@ sealed partial class GameDetector
         var m = GameFolder().Match(path); string folder = m.Success ? (m.Groups[1].Success ? m.Groups[1] : m.Groups[2]).Value : "";
         // A folder name with spaces ("Hollow Knight") was written for people. Otherwise trust the program's own label first.
         foreach (var s in folder.Contains(' ') ? new[] { folder, product, about } : new[] { product.Contains(' ') ? product : "", Split(folder), product, about })
-            if (s.Length < 80 && !generic.Contains(s.ToLowerInvariant())) return Tidy(s);
-        return Tidy(Split(file));
+            if (s.Length < 80 && !generic.Contains(s.ToLowerInvariant())) return Capital(Tidy(s));
+        // Often the folder has the same name, written properly ("VODKA\vodka.exe").
+        string home = Path.GetFileName(Path.GetDirectoryName(path) ?? "");
+        return Capital(Tidy(Split(home.Equals(file, StringComparison.OrdinalIgnoreCase) ? home : file)));
     }
 
     /// The official name from Steam's or Epic's record of the installed game.
@@ -148,6 +152,28 @@ sealed partial class GameDetector
         windowsSays[path] = (yes, Clock.Now + (yes ? 3600 : 30)); return yes;
     }
 
+    static readonly Dictionary<string, bool> gameFiles = new(StringComparer.OrdinalIgnoreCase);
+
+    /// Libraries that come with games and hardly anything else: engines, store kits, and video, sound, controller and upscaling libraries.
+    [GeneratedRegex(@"^((unityplayer|gameassembly|steam_api(64)?|eossdk-.*|galaxy(64)?|bink2?w(32|64)|fmod.*|physx.*|nvngx_dlss.*|sl\.interposer|libxess.*|amd_fidelityfx.*|ffx_.*|dstorage|xinput.*|sdl[23]|openal32|soft_oal|monogame\.framework|fna|microsoft\.xna\.framework.*)\.dll|data\.win)$", RegexOptions.IgnoreCase)] private static partial Regex GameFile();
+    [GeneratedRegex(@"\\binaries\\(win64|win32|wingdk)\\[^\\]+$", RegexOptions.IgnoreCase)] private static partial Regex UnrealFolder();
+
+    /// Tells a game from no store at all by what lies next to it. Only file names are read, once per program.
+    public static bool HasGameFiles(string path)
+    {
+        if (gameFiles.TryGetValue(path, out var c)) return c;
+        bool yes = false;
+        try
+        {
+            string dir = Path.GetDirectoryName(path)!, own = Path.Combine(dir, Path.GetFileNameWithoutExtension(path));
+            yes = UnrealFolder().IsMatch(path) || File.Exists(own + ".pck") || Directory.Exists(own + "_Data") || File.Exists(Path.Combine(dir, "D3D12", "D3D12Core.dll"))
+                || Directory.EnumerateFiles(dir).Any(f => GameFile().IsMatch(Path.GetFileName(f)));
+        }
+        catch { }
+        if (gameFiles.Count > 200) gameFiles.Clear();
+        return gameFiles[path] = yes;
+    }
+
     static bool Listed(List<string> list, string file) => list.Any(x => Path.GetFileNameWithoutExtension(x.Trim()).Equals(file, StringComparison.OrdinalIgnoreCase));
 
     /// true = a game, false = some full-screen program, null = neither.
@@ -161,19 +187,24 @@ sealed partial class GameDetector
         if (cls.ToString() is "WorkerW" or "Progman" or "Shell_TrayWnd" or "ApplicationFrameWindow" || path.Contains(@"\windows\", StringComparison.OrdinalIgnoreCase)) return null;
         if ((GetWindowLongW(h, -16) & 0x00C00000) == 0x00C00000) return null; // has a title bar: maximized, not full-screen
         var mi = new MONITORINFO { Size = Marshal.SizeOf<MONITORINFO>() };
-        return GetWindowRect(h, out var r) && GetMonitorInfoW(mon, ref mi) && r.L <= mi.Mon.L && r.T <= mi.Mon.T && r.R >= mi.Mon.R && r.B >= mi.Mon.B ? false : null;
+        return GetWindowRect(h, out var r) && GetMonitorInfoW(mon, ref mi) && r.L <= mi.Mon.L && r.T <= mi.Mon.T && r.R >= mi.Mon.R && r.B >= mi.Mon.B ? HasGameFiles(path) : null;
     }
 
     /// Call about once a second. Returns true when the current game changed.
     public bool Poll(Settings s)
     {
         var before = Current;
-        if (Current != null && !Alive(Current)) Current = null;
+        if (Current != null && (!Alive(Current) || Listed(s.IgnoredApps, Path.GetFileNameWithoutExtension(Current.Exe)))) Current = null;
         var h = GetForegroundWindow();
         if (h != IntPtr.Zero && GetWindowThreadProcessId(h, out int pid) != 0)
         {
             var mon = MonitorFromWindow(h, 2);
-            if (Current?.Pid == pid) { if (Current.Monitor != mon) Current = Current with { Monitor = mon }; }
+            if (Current?.Pid == pid)
+            {
+                if (Current.Monitor != mon) Current = Current with { Monitor = mon };
+                // Windows needs a moment to recognise a game that is new on this PC, and the list in the settings may have changed.
+                if (!Current.Sure && Judge(h, mon, Current.Exe, Path.GetFileNameWithoutExtension(Current.Exe), s) == true) Current = Current with { Sure = true };
+            }
             else
             {
                 string path = ExePath(pid), file = Path.GetFileNameWithoutExtension(path);

@@ -4,6 +4,7 @@ using System.IO.Compression;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -18,7 +19,7 @@ sealed record UpdateInfo(string Version, string[] Notes, long ZipSize, Dictionar
 sealed partial class Updater(string root, string work, Version current, string home)
 {
     public const string Home = "https://github.com/Mistique707/encore/releases/latest/download/", Page = "https://github.com/Mistique707/encore/releases/latest";
-    static readonly HttpClient http = MakeClient();
+    internal static readonly HttpClient http = MakeClient();
     static readonly JsonSerializerOptions J = new() { PropertyNameCaseInsensitive = true };
 
     public UpdateInfo? Found { get; private set; }
@@ -27,8 +28,45 @@ sealed partial class Updater(string root, string work, Version current, string h
 
     static HttpClient MakeClient()
     {
-        var c = new HttpClient(new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromSeconds(15), PooledConnectionLifetime = TimeSpan.FromMinutes(5) }) { Timeout = Timeout.InfiniteTimeSpan };
+        var c = new HttpClient(new SocketsHttpHandler
+        {
+            ConnectTimeout = TimeSpan.FromSeconds(15), PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+            ConnectCallback = async (to, ct) => new NetworkStream(await Connect(await Dns.GetHostAddressesAsync(to.DnsEndPoint.Host, ct), to.DnsEndPoint.Port, ct), true)
+        }) { Timeout = Timeout.InfiniteTimeSpan };
         c.DefaultRequestHeaders.UserAgent.ParseAdd("Encore"); return c;
+    }
+
+    /// GitHub's download servers have several addresses, and some internet providers block one of them. .NET would wait for that
+    /// one until time is up. Like a browser, give each address a quarter of a second before trying the next one as well, and take
+    /// whichever answers first.
+    internal static async Task<Socket> Connect(IPAddress[] found, int port, CancellationToken ct)
+    {
+        // IPv6 and IPv4 take turns, because often one of the two does not work at all.
+        var all = new Queue<IPAddress>(found.GroupBy(a => a.AddressFamily).SelectMany(g => g.Select((a, i) => (a, i))).OrderBy(x => x.i).Select(x => x.a));
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct); var open = new List<Task<Socket>>(); Exception problem = new SocketException((int)SocketError.HostNotFound);
+        async Task<Socket> Try(IPAddress a)
+        {
+            var s = new Socket(a.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+            try { await s.ConnectAsync(a, port, stop.Token); return s; } catch { s.Dispose(); throw; }
+        }
+        try
+        {
+            while (true)
+            {
+                if (all.TryDequeue(out var next)) open.Add(Try(next));
+                if (open.Count == 0) throw problem;
+                var turn = Task.Delay(all.Count > 0 ? 250 : Timeout.Infinite, stop.Token);
+                var first = await Task.WhenAny(open.Append(turn)); ct.ThrowIfCancellationRequested();
+                if (first is not Task<Socket> t) continue; // nobody answered yet: try one more
+                open.Remove(t); if (t.IsCompletedSuccessfully) return t.Result;
+                problem = t.Exception?.InnerException ?? problem;
+            }
+        }
+        finally
+        {
+            stop.Cancel();
+            foreach (var t in open) _ = t.ContinueWith(x => { if (x.IsCompletedSuccessfully) x.Result.Dispose(); else _ = x.Exception; }, TaskScheduler.Default); // came second
+        }
     }
 
     string At(string file) => Path.Combine(root, file.Replace('/', '\\'));
@@ -36,17 +74,21 @@ sealed partial class Updater(string root, string work, Version current, string h
     string Old(string file) => Path.Combine(work, "old", file.Replace('/', '\\'));
     string Mark => Path.Combine(work, "unfinished.txt");
 
+    internal static TimeSpan Patience = TimeSpan.FromSeconds(20);
+
     /// Asks for the newest release. True when it is newer than this one.
     public async Task<bool> Check()
     {
         try
         {
-            using var limit = new CancellationTokenSource(20_000);
+            using var limit = new CancellationTokenSource(Patience);
             using var r = await http.GetAsync(home + "update.json", HttpCompletionOption.ResponseHeadersRead, limit.Token);
             UpdateInfo? info = null;
             if (r.StatusCode != HttpStatusCode.NotFound) // a release without update.json cannot be installed this way
             {
-                r.EnsureSuccessStatusCode(); await r.Content.LoadIntoBufferAsync(2_000_000); info = Read(await r.Content.ReadAsByteArrayAsync(limit.Token));
+                r.EnsureSuccessStatusCode(); using var body = await r.Content.ReadAsStreamAsync(limit.Token); using var all = new MemoryStream(); var buf = new byte[1 << 14];
+                for (int n; (n = await body.ReadAsync(buf, limit.Token)) > 0; all.Write(buf, 0, n)) if (all.Length > 2_000_000) throw new InvalidDataException("update file too large");
+                info = Read(all.ToArray());
             }
             Found = info != null && Version.Parse(info.Version) > current ? info : null; CheckedAt = DateTime.Now; Problem = "";
         }
