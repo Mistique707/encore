@@ -16,7 +16,8 @@ sealed class MainWindow : Window
     readonly ContentControl page = new() { Focusable = false }; readonly Ellipse dot = new() { Width = 9, Height = 9, VerticalAlignment = VerticalAlignment.Center };
     readonly TextBlock state = new() { FontWeight = FontWeights.SemiBold, FontSize = 13.5 }, detail = Ux.Text("", "Sub"), voiceLine = Ux.Text("", "Sub");
     readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(200) };
-    readonly RadioButton clipsNav; Func<UIElement> current; internal Action? OnTick;
+    readonly RadioButton clipsNav, generalNav; Func<UIElement> current; internal Action? OnTick;
+    readonly CheckBox power; readonly Button update;
     string search = "", gameFilter = ""; int shown = 48; bool favOnly; int loadId;
 
     public MainWindow()
@@ -26,9 +27,11 @@ sealed class MainWindow : Window
         Icon = BitmapFrame.Create(new Uri("pack://application:,,,/encore.ico"));
         SourceInitialized += (_, _) => { int on = 1; DwmSetWindowAttribute(new WindowInteropHelper(this).Handle, 20, ref on, 4); };
 
+        var icons = BitmapDecoder.Create(new Uri("pack://application:,,,/encore.ico"), BitmapCreateOptions.None, BitmapCacheOption.OnLoad).Frames;
+        var logo = new Image { Source = icons.OrderBy(f => f.PixelWidth).First(f => f.PixelWidth >= 64), Width = 28, Height = 28 }; RenderOptions.SetBitmapScalingMode(logo, BitmapScalingMode.HighQuality);
         var nav = new StackPanel();
         nav.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(10, 4, 0, 22), Children = {
-            new Image { Source = BitmapFrame.Create(new Uri("pack://application:,,,/encore.ico"), BitmapCreateOptions.None, BitmapCacheOption.OnLoad), Width = 28, Height = 28 },
+            logo,
             new TextBlock { Text = "Encore", FontFamily = Ux.Res<FontFamily>("Head"), FontSize = 21, FontWeight = FontWeights.SemiBold, Margin = new Thickness(11, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center } } });
         var pages = new SettingsPages(this);
         RadioButton Nav(string text, string glyph, Func<UIElement> make)
@@ -40,12 +43,16 @@ sealed class MainWindow : Window
         clipsNav = Nav("Clips", "\uE714", ClipsPage);
         nav.Children.Add(new Border { Height = 1, Background = Ux.Brush("Line"), Margin = new Thickness(8, 12, 8, 12) });
         Nav("Recording", "\uE7C8", pages.Recording); Nav("Audio", "\uE767", pages.Audio); Nav("Voice", "\uE720", pages.Voice);
-        Nav("Hotkeys", "\uE765", pages.Hotkeys); Nav("Storage", "\uEDA2", pages.Storage); Nav("General", "\uE713", pages.General);
+        Nav("Hotkeys", "\uE765", pages.Hotkeys); Nav("Storage", "\uEDA2", pages.Storage); generalNav = Nav("General", "\uE713", pages.General);
 
-        var card = new Border { Background = Ux.Brush("Panel"), CornerRadius = new CornerRadius(9), Padding = new Thickness(13, 11, 13, 12), Child = new StackPanel { Children = {
-            new StackPanel { Orientation = Orientation.Horizontal, Children = { dot, state.M(9, 0, 0, 0) } }, detail.M(0, 4, 0, 0), voiceLine.M(0, 7, 0, 0) } } };
+        // The switch everything else also flips: hotkey, tray and voice.
+        power = Ux.Switch(S.BufferOn, on => app.SetClipping(on, false)); power.HorizontalAlignment = HorizontalAlignment.Right; power.VerticalAlignment = VerticalAlignment.Center; power.ToolTip = "Turn clipping on or off"; AutomationProperties.SetName(power, "Clipping");
+        var top = new Grid { Children = { new TextBlock { Text = "Clipping", FontFamily = Ux.Res<FontFamily>("Head"), FontSize = 17, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center }, power } };
+        var card = new Border { Background = Ux.Brush("Panel"), CornerRadius = new CornerRadius(9), Padding = new Thickness(13, 11, 13, 13), Child = new StackPanel { Children = {
+            top, new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 9, 0, 0), Children = { dot, state.M(9, 0, 0, 0) } }, detail.M(0, 4, 0, 0), voiceLine.M(0, 7, 0, 0) } } };
         detail.FontSize = voiceLine.FontSize = 12;
-        var side = new DockPanel { Margin = new Thickness(12, 18, 12, 12) }; DockPanel.SetDock(card, Dock.Bottom); side.Children.Add(card); side.Children.Add(nav);
+        update = Ux.Btn("Update", ShowUpdate, "Primary", "\uE896"); update.Margin = new Thickness(0, 0, 0, 10); ShowUpdateButton();
+        var side = new DockPanel { Margin = new Thickness(12, 18, 12, 12) }; DockPanel.SetDock(card, Dock.Bottom); DockPanel.SetDock(update, Dock.Bottom); side.Children.Add(card); side.Children.Add(update); side.Children.Add(nav);
         var root = new Grid { ColumnDefinitions = { new() { Width = new GridLength(224) }, new() } };
         root.Children.Add(new Border { Background = Ux.Brush("Side"), Child = side }); root.Children.Add(page.At(0, 1)); Content = root;
 
@@ -54,28 +61,39 @@ sealed class MainWindow : Window
         app.ClipsChanged += Reload; Closed += (_, _) => { timer.Stop(); app.ClipsChanged -= Reload; Leave(); page.Content = null; };
     }
 
-    void Leave() { OnTick = null; E.TestVoice = false; (page.Content as PlayerPage)?.Close(); }
+    void Leave() { OnTick = null; E.TestVoice = false; E.VoiceHeard = null; (page.Content as PlayerPage)?.Close(); }
     void Go(Func<UIElement> make) { Leave(); current = make; page.Content = make(); }
     internal void RefreshPage() { if (page.Content is not PlayerPage) Go(current); }
+
+    internal void ShowUpdateButton() { var u = app.Updates.Found; update.Visibility = u == null ? Visibility.Collapsed : Visibility.Visible; if (u != null) ((TextBlock)((StackPanel)update.Content).Children[1]).Text = $"Update to {u.Version}"; }
+    internal void ShowUpdate() { if (generalNav.IsChecked == true) RefreshPage(); else generalNav.IsChecked = true; }
     void Reload() { if (current == ClipsPage && page.Content is not PlayerPage) Go(ClipsPage); }
 
     void Status()
     {
-        var r = E.Recorder; string c, s, d;
-        if (!S.BufferOn) (c, s, d) = ("Muted", "Buffer off", "Nothing is being recorded");
-        else if (E.WaitingForGame) (c, s, d) = ("Muted", "Waiting for a game", "Starts by itself when you play");
+        var r = E.Recorder; string c, s, d, game = E.Games.Current?.Name ?? "";
+        if (!S.BufferOn) (c, s, d) = ("Muted", "Off", "Nothing is being recorded.");
+        else if (E.Paused) (c, s, d) = ("Muted", "Paused", "The PC is locked or asleep.");
+        else if (E.WaitingForGame) (c, s, d) = ("Muted", "Waiting for a game", "Starts by itself when you play.");
         else if (r.State == RecState.Running)
         {
-            var u = r.Buffer.Usage; int have = (int)Math.Min(u.seconds, S.ClipSeconds);
-            (c, s, d) = ("Good", have < S.ClipSeconds ? $"Filling, {have} of {S.ClipSeconds} s" : $"Last {Len(S.ClipSeconds)} ready", $"{r.Size.w} x {r.Size.h} at {S.Fps} fps\n{r.Encoder}" + (E.Games.Current != null ? $"\n{E.Games.Current.Name}" : ""));
+            int have = (int)Math.Min(r.Buffer.Usage.seconds, S.ClipSeconds);
+            (c, s, d) = ("Good", game != "" ? game : "Screen", have < S.ClipSeconds ? $"Getting ready, {have} of {S.ClipSeconds} s" : $"The last {Len(S.ClipSeconds)} can be clipped.");
         }
         else if (r.State == RecState.Error) (c, s, d) = ("Bad", "Capture problem", r.Error);
         else (c, s, d) = ("Accent", "Starting", r.Error);
         if (E.Pending > 0) s = "Saving clip...";
-        dot.Fill = Ux.Brush(c); state.Text = s; detail.Text = d;
-        voiceLine.Text = !S.Voice ? $"{(S.ClipHotkey == "" ? "Voice is off" : S.ClipHotkey + " to clip")}" :
-            E.Voice?.Error is { Length: > 0 } ve ? ve : E.MicError != "" ? E.MicError : E.Voice?.Ready == true ? $"Say \"Hey {S.WakeName}, {S.Command}\"" : "Loading voice...";
-        voiceLine.Foreground = Ux.Brush(S.Voice && (E.Voice?.Error is { Length: > 0 } || E.MicError != "") ? "Bad" : "Accent");
+        dot.Fill = Ux.Brush(c); state.Text = s; detail.Text = d; if (power.IsChecked != S.BufferOn) power.IsChecked = S.BufferOn;
+        string? bad = S.Voice ? E.Voice?.Error is { Length: > 0 } ve ? ve : E.MicError != "" ? E.MicError : null : null;
+        voiceLine.Text = bad ?? HowTo(); voiceLine.Foreground = Ux.Brush(bad != null ? "Bad" : "Accent");
+    }
+
+    /// The one thing to say or press right now.
+    string HowTo()
+    {
+        if (!S.BufferOn) return S.Voice && S.VoiceSwitch ? $"Say \"Hey {S.WakeName}, {Settings.First(S.StartCommand)}\"" : app.Key("toggle") is { Length: > 0 } t ? $"{t} turns it on" : "";
+        string key = app.Key("clip"); if (!S.Voice) return key == "" ? "" : $"{key} to clip";
+        return E.Voice?.Ready != true ? "Loading voice..." : $"Say \"Hey {S.WakeName}, {S.Command}\"" + (key == "" ? "" : $" or press {key}");
     }
     internal static string Len(int s) => s < 60 || s % 60 != 0 ? $"{s} seconds" : s == 60 ? "minute" : $"{s / 60} minutes";
 
@@ -95,6 +113,7 @@ sealed class MainWindow : Window
         var wrap = new WrapPanel { Margin = new Thickness(20, 0, 12, 20) }; var more = Ux.Btn("Show more", () => { }).M(28, 0, 0, 28); more.HorizontalAlignment = HorizontalAlignment.Left; more.Visibility = Visibility.Collapsed;
         var empty = new StackPanel { Margin = new Thickness(28, 60, 28, 0), MaxWidth = 460, HorizontalAlignment = HorizontalAlignment.Left, Visibility = Visibility.Collapsed };
         var body = new DockPanel(); DockPanel.SetDock(head, Dock.Top); body.Children.Add(head);
+        if (app.JustUpdated) { var news = News(body); DockPanel.SetDock(news, Dock.Top); body.Children.Add(news); }
         body.Children.Add(new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = new StackPanel { Children = { wrap, more, empty } } });
 
         List<Clip> all = new(); int id = ++loadId;
@@ -108,7 +127,7 @@ sealed class MainWindow : Window
             if (list.Count > 0) return;
             if (all.Count > 0) { empty.Children.Add(Ux.Text("No clips match", "H2")); empty.Children.Add(Ux.Text("Try another search or game.", "Sub")); return; }
             empty.Children.Add(Ux.Text("No clips yet", "H2"));
-            var keys = S.ClipHotkey == "" ? "" : $" or press {S.ClipHotkey}";
+            var keys = app.Key("clip") == "" ? "" : $" or press {app.Key("clip")}";
             empty.Children.Add(Ux.Text(S.Voice ? $"Play something, then say \"Hey {S.WakeName}, {S.Command}\"{keys}. Encore saves the {Len(S.ClipSeconds)} that just happened." : $"Play something, then {(keys == "" ? "use Clip now" : keys[4..])}. Encore saves the {Len(S.ClipSeconds)} that just happened.", "Sub"));
         }
         ((Button)more).Click += (_, _) => { shown += 48; Fill(); };
@@ -127,6 +146,20 @@ sealed class MainWindow : Window
             Fill(); _ = Task.Run(() => Library.PruneCache(all));
         }
         return body;
+    }
+
+    /// Shown once after an update.
+    Border News(DockPanel page)
+    {
+        var list = new StackPanel(); var box = new Border { Background = Ux.Brush("Panel"), CornerRadius = new CornerRadius(10), Padding = new Thickness(20, 16, 20, 18), Margin = new Thickness(28, 0, 28, 18), MaxWidth = 860, HorizontalAlignment = HorizontalAlignment.Left, Child = list };
+        list.Children.Add(Ux.Text($"New in Encore {App.Version}", "H2").M(0, 0, 0, 8)); list.Children.Add(Bullets(App.Notes));
+        var ok = Ux.Btn("Got it", () => { S.LastVersion = App.Version.ToString(); S.Save(); page.Children.Remove(box); }).M(0, 14, 0, 0); ok.HorizontalAlignment = HorizontalAlignment.Left; list.Children.Add(ok); return box;
+    }
+    internal static UIElement Bullets(IEnumerable<string> lines)
+    {
+        var p = new StackPanel();
+        foreach (var l in lines) { var g = new Grid { ColumnDefinitions = { new() { Width = new GridLength(18) }, new() }, Margin = new Thickness(0, 3, 0, 3) }; var d = new Ellipse { Width = 5, Height = 5, Fill = Ux.Brush("Accent"), HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(1, 7, 0, 0) }; g.Children.Add(d); var x = Ux.Text(l, "Sub"); x.Foreground = Ux.Brush("Text"); g.Children.Add(x.At(0, 1)); p.Children.Add(g); }
+        return p;
     }
 
     internal bool IsFav(Clip c) => S.Favorites.Contains(c.Path, StringComparer.OrdinalIgnoreCase);

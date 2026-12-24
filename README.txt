@@ -10,6 +10,16 @@ START
 
 Closing the window keeps Encore running in the tray, next to the clock. Right-click the icon there to quit.
 
+TURN IT OFF AND ON
+Say "Hey Encore, stop clipping" and "Hey Encore, start clipping", press Ctrl+F8, or use the switch in the window.
+While it is off, nothing is recorded and the tray icon is grey.
+
+UPDATES
+Encore tells you when there is a new version. Click Update, and it installs and restarts in a few seconds.
+It downloads only the files that changed. Your settings and clips stay.
+Coming from version 1.0.0? It could not update itself yet. Quit it from the tray, extract the new zip, and copy the
+"data" folder from your old Encore folder into the new one. That keeps your settings.
+
 NEEDS
 Windows 10 (version 2004 or newer) or Windows 11, 64-bit. Nothing to install.
 Any NVIDIA, AMD or Intel graphics from about the last 8 years works best.
@@ -24,9 +34,11 @@ IF SOMETHING IS WRONG
 - Anything else: General > Open log.
 
 PRIVACY
-Everything happens on your PC. Encore has no account and never connects to the internet. If Discord is
-running, Encore tells the Discord app that it is open, so your profile can show it (General page turns it off).
-It records your whole display, so notifications and chats on that screen can end up in a clip.
+Speech, video and clips never leave your PC, and there is no account.
+Encore uses the internet for one thing: a few times a day it asks GitHub for the newest version number. It sends
+nothing about you. The General page turns this off.
+If Discord is running, your profile shows the game you are clipping. The General page turns this off too.
+Encore records your whole display, so notifications and chats on that screen can end up in a clip.
 If you record voice chat, let the others know.
 
 MOVE OR REMOVE

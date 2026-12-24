@@ -10,24 +10,27 @@ sealed class Engine : IDisposable
     public readonly Recorder Recorder = new();
     public readonly GameDetector Games = new();
     public VoiceListener? Voice { get; private set; }
-    AudioSource? pc, mic; AudioTrack? pcTrack, micTrack;
+    AudioSource? pc, mic; volatile AudioTrack? pcTrack, micTrack;
     readonly System.Threading.Timer tick; readonly SemaphoreSlim saving = new(1); readonly object L = new();
-    string recKey = "", audioKey = "", voiceKey = ""; IntPtr recMonitor; double lastTrigger = -10; bool disposed;
+    string recKey = "", pcKey = "", micKey = "", trackKey = "", voiceKey = ""; IntPtr recMonitor; double lastTrigger = -10, nextHealth = 60; bool disposed;
+    readonly HashSet<string> pauses = new();
 
     public event Action? Changed;                       // any status change
     public event Action<double>? Clipping;              // trigger accepted
     public event Action<ClipSaved>? Saved;
     public event Action<string>? Failed;
     public event Action<string>? VoiceStatus;
-    public volatile bool TestVoice;                     // voice page: react, but do not save
-    public Action? VoiceHeard;
+    public event Action<bool>? SwitchAsked;             // "start clipping" / "stop clipping" was said
+    public volatile bool TestVoice;                     // voice page: react, but do nothing
+    public Action<VoiceCommand>? VoiceHeard;
 
     public string PcError => S.PcAudio && pc != null ? pc.Error : "";
     public string MicError => mic != null ? mic.Error : "";
     public string MicName => mic?.DeviceName ?? "";
     public bool Buffering => Recorder.State == RecState.Running;
     public bool WaitingForGame => S.BufferOn && S.When == RecordWhen.InGames && Games.Current == null;
-    public int Pending { get; private set; }
+    public bool Paused { get { lock (pauses) return pauses.Count > 0; } }
+    int pending; public int Pending => Volatile.Read(ref pending);
 
     public Engine(Settings s)
     {
@@ -39,16 +42,34 @@ sealed class Engine : IDisposable
 
     public void Start() { Apply(S); tick.Change(1000, 1000); }
 
-    int ticking;
+    int ticking, sleepTicks;
     void Tick()
     {
         if (Interlocked.Exchange(ref ticking, 1) == 1) return;
         try
         {
-            if (!disposed && Games.Poll(S)) { Log.Write("game: " + (Games.Current?.Name ?? "none")); lock (L) Sync(); Changed?.Invoke(); }
+            if (disposed) return;
+            bool asleep; lock (pauses) asleep = pauses.Contains("asleep");
+            if (!asleep) sleepTicks = 0; else if (++sleepTicks > 60) Pause("asleep", false); // Windows never said it woke up, yet here we are
+            if (!Paused && Games.Poll(S)) { Log.Write("game: " + (Games.Current is { } g ? g.Name + (g.Sure ? "" : " (full-screen app)") : "none")); lock (L) Sync(); Changed?.Invoke(); }
+            if (Clock.Now > nextHealth) { nextHealth = Clock.Now + 900; Log.Write("health: " + Health()); }
         }
         catch (Exception e) { Log.Write("tick: " + e); }
         finally { ticking = 0; }
+    }
+
+    /// One line that shows whether anything is growing. Goes to the log every 15 minutes.
+    public string Health()
+    {
+        using var p = System.Diagnostics.Process.GetCurrentProcess();
+        return $"{p.PrivateMemorySize64 >> 20} MB ({GC.GetTotalMemory(false) >> 20} managed), {p.HandleCount} handles, {p.Threads.Count} threads, buffer {Recorder.Buffer.Usage.ramBytes >> 20} MB, capture {Recorder.CaptureMb} MB, {Recorder.Restarts} capture restarts";
+    }
+
+    /// Stops capture and microphone while the PC is locked or asleep: there is nothing to record, and drivers get to rest.
+    public void Pause(string why, bool on)
+    {
+        lock (pauses) if (!(on ? pauses.Add(why) : pauses.Remove(why))) return;
+        Log.Write($"{(on ? "paused" : "resumed")}: {why}"); lock (L) Sync(); Changed?.Invoke();
     }
 
     public (float pc, float mic) Levels() => (pc?.TakePeak() ?? 0, mic?.TakePeak() ?? 0);
@@ -59,41 +80,41 @@ sealed class Engine : IDisposable
     void Sync()
     {
         if (disposed) return;
-        bool on = S.BufferOn && (S.When == RecordWhen.Always || Games.Current != null);
+        bool awake = !Paused, on = awake && S.BufferOn && (S.When == RecordWhen.Always || Games.Current != null);
         var monitor = S.Display == "" ? Games.Current?.Monitor ?? recMonitor : IntPtr.Zero;
         // Compare by display, not by game, so starting a game on the same screen keeps the buffer.
         string rk = !on ? "" : string.Join('|', S.ClipSeconds, S.ExtraSeconds, S.Height, S.Fps, S.Quality, S.CustomMbps, S.Codec, S.Encoder, Displays.Pick(S.Display, monitor)?.Device, S.ShowCursor, S.Storage);
 
         double keep = S.ClipSeconds + S.ExtraSeconds + 10;
-        bool wantPc = on && S.PcAudio, clipMic = on && S.MicAudio, wantMic = clipMic || S.Voice;
-        string ak = string.Join('|', keep, wantPc, S.OutputDevice, clipMic, wantMic, S.MicDevice);
-        string vk = S.Voice ? $"{S.WakeName}|{S.Command}|{S.Sensitivity}" : "";
+        bool wantPc = on && S.PcAudio, clipMic = on && S.MicAudio, wantMic = clipMic || awake && S.Voice;
+        string vk = S.Voice ? $"{S.WakeName}|{S.Command}|{(S.VoiceSwitch ? S.StopCommand + "|" + S.StartCommand : "")}|{S.Sensitivity}" : "";
 
         if (vk != voiceKey)
         {
             voiceKey = vk; var old = Voice; Voice = null; old?.Dispose();
             if (S.Voice)
             {
-                var v = new VoiceListener(S.WakeName, S.Command, S.Sensitivity);
-                v.Triggered += len => { if (TestVoice) VoiceHeard?.Invoke(); else Trigger(S.CutCommand ? Clock.Now - len - 0.4 : Clock.Now, true); };
+                var v = new VoiceListener(S.WakeName, S.Phrases(), S.Sensitivity);
+                v.Triggered += (cmd, len) =>
+                {
+                    if (TestVoice) VoiceHeard?.Invoke(cmd);
+                    else if (cmd == VoiceCommand.Clip) Trigger(S.CutCommand ? Clock.Now - len - 0.4 : Clock.Now, true);
+                    else SwitchAsked?.Invoke(cmd == VoiceCommand.Start);
+                };
                 v.Status += m => { VoiceStatus?.Invoke(m); Changed?.Invoke(); };
                 Voice = v;
             }
         }
-        if (ak != audioKey)
-        {
-            audioKey = ak; pc?.Dispose(); mic?.Dispose(); pc = mic = null; pcTrack = micTrack = null;
-            if (wantPc) { var t = pcTrack = new(2, keep); pc = new(true, S.OutputDevice, 2, (at, d) => t.Write(at, d)); }
-            if (wantMic)
-            {
-                var t = clipMic ? micTrack = new(1, keep) : null;
-                mic = new(false, S.MicDevice, 1, (at, d) => { t?.Write(at, d); Voice?.Feed(d); });
-            }
-        }
+        // The streams stay open when only the tracks change, so turning clipping on and off does not reopen the microphone.
+        string tk = $"{keep}|{wantPc}|{clipMic}", pk = wantPc ? "on|" + S.OutputDevice : "", mk = wantMic ? "on|" + S.MicDevice : "";
+        if (tk != trackKey) { trackKey = tk; pcTrack = wantPc ? new(2, keep) : null; micTrack = clipMic ? new(1, keep) : null; }
+        if (pk != pcKey) { pcKey = pk; pc?.Dispose(); pc = wantPc ? new(true, S.OutputDevice, 2, (at, d) => pcTrack?.Write(at, d)) : null; }
+        if (mk != micKey) { micKey = mk; mic?.Dispose(); mic = wantMic ? new(false, S.MicDevice, 1, (at, d) => { micTrack?.Write(at, d); Voice?.Feed(d); }) : null; }
         if (rk != recKey)
         {
             recKey = rk; recMonitor = monitor;
-            if (on) Recorder.Start(S, monitor); else Recorder.Stop();
+            if (on) Recorder.Start(S, monitor);
+            else { Recorder.Stop(); GC.Collect(2, GCCollectionMode.Aggressive, true, true); } // hand the video's memory back
         }
     }
 
@@ -105,15 +126,18 @@ sealed class Engine : IDisposable
             if (Clock.Now - lastTrigger < 1.5) return; // key bounce, or voice and hotkey together
             lastTrigger = Clock.Now;
         }
-        if (Recorder.State == RecState.Off) { Failed?.Invoke(WaitingForGame ? "Waiting for a game to start" : "Clip buffer is off"); return; }
-        _ = SaveAsync(end, voice);
+        if (Recorder.State == RecState.Off) { Failed?.Invoke(WaitingForGame ? "Waiting for a game to start" : S.Voice && S.VoiceSwitch ? $"Clipping is off. Say \"Hey {S.WakeName}, {Settings.First(S.StartCommand)}\"" : "Clipping is off"); return; }
+        if (Pending >= 4) { Failed?.Invoke("Still saving your last clips"); return; }
+        // Not on the caller's thread: someone who quits right after pressing the key makes the UI thread wait for this very clip.
+        Interlocked.Increment(ref pending); Task.Run(() => SaveAsync(end, voice));
     }
 
     async Task SaveAsync(double end, bool voice)
     {
-        var s = S; Clipping?.Invoke(s.ExtraSeconds); Pending++; Changed?.Invoke();
+        var s = S;
         try
         {
+            Clipping?.Invoke(s.ExtraSeconds); Changed?.Invoke();
             double start = end - s.ClipSeconds;
             if (s.ExtraSeconds > 0 && !(voice && s.CutCommand)) end += s.ExtraSeconds;
             // Let the encoder pipeline deliver the last frames and audio packets.
@@ -123,18 +147,20 @@ sealed class Engine : IDisposable
             using var snap = Recorder.Buffer.Take(start, end);
             if (snap == null || Math.Min(end, snap.End) - snap.Start < 1.5) { Failed?.Invoke("Nothing recorded yet. Try again in a few seconds."); return; }
             double dur = Math.Min(end, snap.End + 1.0 / s.Fps) - snap.Start;
-            var pcm = pt?.Read(snap.Start, dur); var mcm = mt?.Read(snap.Start, dur);
-            await saving.WaitAsync();
+            // The sound goes to disk right away: it would be overwritten while waiting for an earlier clip to finish.
+            string id = Path.Combine(Paths.Temp, Guid.NewGuid().ToString("N")); string? wp = pt == null ? null : id + "p.wav", wm = mt == null ? null : id + "m.wav";
             try
             {
-                var path = await ClipWriter.Write(s, snap, dur, pcm, mcm, game);
+                await Task.Run(() => { if (wp != null) pt!.Save(wp, snap.Start, dur); if (wm != null) mt!.Save(wm, snap.Start, dur); });
+                await saving.WaitAsync();
+                string path; try { path = await ClipWriter.Write(s, snap, dur, wp, wm, game); } finally { saving.Release(); }
                 Log.Write($"saved {path} ({dur:F1}s)");
                 Saved?.Invoke(new(path, dur, game));
             }
-            finally { saving.Release(); }
+            finally { foreach (var f in new[] { wp, wm }) if (f != null) try { File.Delete(f); } catch { } }
         }
         catch (Exception e) { Log.Write("clip failed: " + e); Failed?.Invoke("Clip could not be saved: " + e.Message); }
-        finally { Pending--; Changed?.Invoke(); }
+        finally { Interlocked.Decrement(ref pending); Changed?.Invoke(); }
     }
 
     public void Dispose()
@@ -164,19 +190,18 @@ static class ClipWriter
 
     static string Vol(int percent) => (percent / 100.0).ToString("0.##", CultureInfo.InvariantCulture);
 
-    public static async Task<string> Write(Settings s, Snapshot snap, double dur, short[]? pc, short[]? mic, string game)
+    public static async Task<string> Write(Settings s, Snapshot snap, double dur, string? pcWav, string? micWav, string game)
     {
         string g = SafeName(game), dir = Path.Combine(s.Folder, g); Directory.CreateDirectory(dir);
         var drive = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(dir))!);
         if (drive.IsReady && drive.AvailableFreeSpace < 1_000_000_000) throw new IOException("less than 1 GB free on " + drive.Name);
         string final = Unique(Path.Combine(dir, $"{g} {DateTime.Now:yyyy-MM-dd HH-mm-ss}.mp4")), part = final + ".part";
-        string id = Guid.NewGuid().ToString("N"), wp = Path.Combine(Paths.Temp, id + "p.wav"), wm = Path.Combine(Paths.Temp, id + "m.wav");
         try
         {
             var a = new List<string> { "-loglevel", "error", "-f", "mpegts", "-i", "pipe:0" };
             int n = 1, ip = 0, im = 0;
-            if (pc != null) { Wav.Write(wp, pc, 2, AudioTrack.Rate); a.AddRange(new[] { "-i", wp }); ip = n++; }
-            if (mic != null) { Wav.Write(wm, mic, 1, AudioTrack.Rate); a.AddRange(new[] { "-i", wm }); im = n++; }
+            if (pcWav != null) { a.AddRange(new[] { "-i", pcWav }); ip = n++; }
+            if (micWav != null) { a.AddRange(new[] { "-i", micWav }); im = n++; }
             const string lim = "alimiter=limit=0.97:level=0", st = "aformat=channel_layouts=stereo";
             string P = $"[{ip}:a]volume={Vol(s.PcVolume)},{st}", M = $"[{im}:a]volume={Vol(s.MicVolume)},{st}";
             bool both = ip > 0 && im > 0, split = both && s.SeparateTracks;
@@ -196,6 +221,6 @@ static class ClipWriter
             File.Move(part, final);
             return final;
         }
-        finally { foreach (var f in new[] { wp, wm, part }) try { File.Delete(f); } catch { } }
+        finally { try { File.Delete(part); } catch { } }
     }
 }

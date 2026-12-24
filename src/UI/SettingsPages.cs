@@ -28,7 +28,7 @@ sealed class SettingsPages(MainWindow w)
     static void Head(Panel p, string t) => p.Children.Add(Ux.Text(t, "H2"));
     CheckBox Toggle(bool v, Action<bool> set, bool redraw = false)
     {
-        var c = new CheckBox { IsChecked = v }; c.Click += (_, _) => { set(c.IsChecked == true); app.SettingsChanged(); if (redraw) w.RefreshPage(); }; return c;
+        return Ux.Switch(v, on => { set(on); app.SettingsChanged(); if (redraw) w.Dispatcher.BeginInvoke(w.RefreshPage); });
     }
     ComboBox Pick<T>(T v, Action<T> set, params (string text, T value)[] items) => Pick(v, set, false, items);
     ComboBox Pick<T>(T v, Action<T> set, bool redraw, params (string text, T value)[] items)
@@ -61,10 +61,10 @@ sealed class SettingsPages(MainWindow w)
         void Estimate()
         {
             var d = E.Recorder.Display ?? Displays.Pick(S.Display, IntPtr.Zero); var (ow, oh) = Recorder.OutputSize(S.Height, d?.W ?? 1920, d?.H ?? 1080); double mbps = S.Bitrate(ow, oh) / 1e6, mb = mbps / 8 * S.ClipSeconds;
-            bool disk = S.Storage == BufferStorage.Disk || S.Storage == BufferStorage.Auto && mbps / 8 * (S.ClipSeconds + S.ExtraSeconds) > 400;
-            est.Text = $"{ow} x {oh}, up to {mbps:0} Mbps. Each clip is about {mb:0} MB. The buffer is kept {(disk ? "on disk" : "in memory, so your SSD is not worn")}.";
+            est.Text = $"{ow} x {oh}, up to {mbps:0} Mbps. Each clip is about {mb:0} MB. Until you clip, the video is kept {(Recorder.UsesDisk(S, S.Bitrate(ow, oh)) ? "in a temporary file on disk" : "in memory, so your SSD is not worn")}.";
         }
-        Row(p, "Clip buffer", "Turn off to stop all recording.", Toggle(S.BufferOn, v => S.BufferOn = v));
+        var main = Ux.Switch(S.BufferOn, on => app.SetClipping(on, false)); w.OnTick = () => { if (main.IsChecked != S.BufferOn) main.IsChecked = S.BufferOn; };
+        Row(p, "Clipping", "Off means nothing is recorded at all." + (S.Voice && S.VoiceSwitch ? $" You can also say \"Hey {S.WakeName}, {Settings.First(S.StopCommand)}\"." : ""), main);
         Row(p, "When to record", "", Pick(S.When, v => S.When = v, ("Always", RecordWhen.Always), ("Only while a game is running", RecordWhen.InGames)));
         Row(p, "Clip length", "How far back each clip goes.", Pick(S.ClipSeconds, v => { S.ClipSeconds = v; Estimate(); }, new[] { 15, 30, 45, 60, 90, 120, 180, 300, 600 }.Select(x => (x < 60 ? $"{x} seconds" : x == 90 ? "1.5 minutes" : x == 60 ? "1 minute" : $"{x / 60} minutes", x)).ToArray()));
         Row(p, "Keep recording after", "Adds a little of what happens after you clip.", Pick(S.ExtraSeconds, v => S.ExtraSeconds = v, ("Off", 0), ("3 seconds", 3), ("5 seconds", 5), ("10 seconds", 10), ("15 seconds", 15)));
@@ -81,7 +81,7 @@ sealed class SettingsPages(MainWindow w)
         Head(p, "Performance");
         Row(p, "Encoder", "Automatic uses the video chip on your graphics card, which barely touches game performance.", Pick(S.Encoder, v => S.Encoder = v, ("Automatic", EncoderChoice.Auto), ("NVIDIA NVENC", EncoderChoice.Nvidia), ("AMD AMF", EncoderChoice.Amd), ("Intel Quick Sync", EncoderChoice.Intel), ("CPU (slow PCs: avoid)", EncoderChoice.Cpu)));
         Row(p, "Video format", "H.264 plays everywhere. HEVC files are smaller, but some apps cannot play them.", Pick(S.Codec, v => { S.Codec = v; Estimate(); }, ("H.264", Codec.H264), ("HEVC (H.265)", Codec.HEVC)));
-        Row(p, "Keep buffer in", "Automatic uses memory, and disk only for very long clips.", Pick(S.Storage, v => { S.Storage = v; Estimate(); }, ("Automatic", BufferStorage.Auto), ("Memory", BufferStorage.Memory), ("Disk", BufferStorage.Disk)));
+        Row(p, "Keep video in", "Automatic uses memory, and disk only for very long clips.", Pick(S.Storage, v => { S.Storage = v; Estimate(); }, ("Automatic", BufferStorage.Auto), ("Memory", BufferStorage.Memory), ("Disk", BufferStorage.Disk)));
         Head(p, "Game detection");
         Row(p, "Also treat as games", "Program names, separated by commas.", Input(string.Join(", ", S.ExtraGames), "mygame.exe", v => S.ExtraGames = Split(v)));
         Row(p, "Never treat as games", "", Input(string.Join(", ", S.IgnoredApps), "player.exe", v => S.IgnoredApps = Split(v)));
@@ -104,7 +104,7 @@ sealed class SettingsPages(MainWindow w)
         Head(p, "PC sound");
         Row(p, "Record PC sound", "Game, voice chat and music.", Toggle(S.PcAudio, v => S.PcAudio = v));
         Row(p, "Output device", "Pick the headset or speakers you play on.", Pick(S.OutputDevice, v => S.OutputDevice = v, Devices(true)), 280);
-        Row(p, "PC volume in clips", "", Slide(S.PcVolume, 0, 200, " %", v => S.PcVolume = v)); Row(p, "Level", "Active while the buffer is running.", pm);
+        Row(p, "PC volume in clips", "", Slide(S.PcVolume, 0, 200, " %", v => S.PcVolume = v)); Row(p, "Level", "Moves while clipping is on.", pm);
         Head(p, "Microphone");
         Row(p, "Record my microphone", "Voice clipping works even when this is off.", Toggle(S.MicAudio, v => S.MicAudio = v));
         Row(p, "Microphone", "With Bluetooth headsets, using the headset mic lowers game sound quality. A USB or laptop mic avoids that.", Pick(S.MicDevice, v => S.MicDevice = v, Devices(false)), 280);
@@ -118,36 +118,55 @@ sealed class SettingsPages(MainWindow w)
     public UIElement Voice()
     {
         var (view, p) = Page("Voice", "Speech is recognized on this PC. No audio is uploaded, and it works offline.");
-        Row(p, "Voice clipping", "", Toggle(S.Voice, v => S.Voice = v, true));
+        Row(p, "Voice control", "", Toggle(S.Voice, v => S.Voice = v, true));
         if (!S.Voice) return view;
+
         // Test panel
-        var big = new TextBlock { FontFamily = Ux.Res<FontFamily>("Head"), FontSize = 20, TextWrapping = TextWrapping.Wrap }; var sub = Ux.Text("", "Sub"); var (meter, set) = Meter(); double heard = -99; int count = 0;
+        var big = new TextBlock { FontFamily = Ux.Res<FontFamily>("Head"), FontSize = 20, TextWrapping = TextWrapping.Wrap }; var sub = Ux.Text("", "Sub"); var (meter, set) = Meter(); double heard = -99; int count = 0; VoiceCommand last = VoiceCommand.Clip;
         var test = new Border { Background = Ux.Brush("Panel"), CornerRadius = new CornerRadius(10), Padding = new Thickness(20, 17, 20, 18), Margin = new Thickness(0, 18, 0, 6), Child = new StackPanel { Children = { big, sub.M(0, 5, 0, 12), meter } } }; meter.HorizontalAlignment = HorizontalAlignment.Left; p.Children.Add(test);
-        E.TestVoice = true; void Heard() => w.Dispatcher.BeginInvoke(() => { heard = Clock.Now; count++; Sounds.Play(true, S.SoundVolume); }); E.VoiceHeard = Heard;
+        E.VoiceHeard = c => w.Dispatcher.BeginInvoke(() => { heard = Clock.Now; last = c; count++; Sounds.Play(true, app.TestInstance ? 0 : S.SoundVolume); });
         w.OnTick = () =>
         {
-            set(E.Levels().mic); string? err = E.Voice?.Error is { Length: > 0 } a ? a : E.MicError != "" ? E.MicError : null;
-            big.Text = err != null ? "Voice is not working" : Clock.Now - heard < 3 ? "Heard you" : $"Say \"Hey {S.WakeName}, {S.Command}\""; big.Foreground = Ux.Brush(err != null ? "Bad" : Clock.Now - heard < 3 ? "Good" : "Text");
-            sub.Text = err ?? (E.Voice?.Ready != true ? "Loading the speech engine..." : $"Try it now. While this page is open it only tests, it does not save clips.{(count > 0 ? $" Heard {count} time{(count == 1 ? "" : "s")}." : "")}\nMicrophone: {E.MicName}");
+            E.TestVoice = w.IsActive; // only while you are looking at this page, so a forgotten window never swallows a clip
+            set(E.Levels().mic); string? err = E.Voice?.Error is { Length: > 0 } a ? a : E.MicError != "" ? E.MicError : null; bool now = Clock.Now - heard < 3;
+            big.Text = err != null ? "Voice is not working" : now ? last switch { VoiceCommand.Clip => "Heard: clip", VoiceCommand.Stop => "Heard: turn clipping off", _ => "Heard: turn clipping on" } : $"Say \"Hey {S.WakeName}, {S.Command}\""; big.Foreground = Ux.Brush(err != null ? "Bad" : now ? "Good" : "Text");
+            sub.Text = err ?? (E.Voice?.Ready != true ? "Loading the speech engine..." : $"{(S.VoiceSwitch ? $"Or \"{Settings.First(S.StopCommand)}\" and \"{Settings.First(S.StartCommand)}\" after the name. " : "")}While this page is open it only tests: nothing is saved or switched.{(count > 0 ? $" Heard {count} time{(count == 1 ? "" : "s")}." : "")}\nMicrophone: {E.MicName}");
         };
-        w.OnTick();
-        Head(p, "Your phrase"); var msg = Ux.Text("", "Sub");
-        TextBox Word(string v, Action<string> apply) { var t = new TextBox { Text = v }; void Go() { if (t.Text.Trim() == v) return; _ = Check(t.Text.Trim(), x => { v = x; t.Text = x; apply(x); }); } t.LostKeyboardFocus += (_, _) => Go(); t.KeyDown += (_, e) => { if (e.Key == Key.Enter) Go(); }; return t; }
-        async Task Check(string text, Action<string> ok)
+
+        Head(p, "What you say"); var msg = Ux.Text("", "Sub");
+        // Every phrase is checked before it is used: known words, and not the same as another command.
+        TextBox Phrase(Func<string> get, Action<string> set_, bool several)
         {
-            msg.Foreground = Ux.Brush("Bad"); string n = VoiceListener.Normalize(text);
-            if (n.Length < 3) { msg.Text = "Use at least three letters."; return; }
-            try
+            var t = new TextBox { Text = get() };
+            async void Go()
             {
-                var bad = await Task.Run(() => VoiceListener.UnknownWords(text));
-                if (bad.Count > 0) { msg.Text = $"The speech engine does not know \"{bad[0]}\". Use a normal English word or a common name."; return; }
-                ok(text); app.SettingsChanged(); msg.Foreground = Ux.Brush("Good"); msg.Text = $"Now say \"Hey {S.WakeName}, {S.Command}\".";
+                string text = several ? string.Join(", ", Settings.Ways(t.Text)) : t.Text.Trim(); if (text == get()) { t.Text = text; return; }
+                msg.Foreground = Ux.Brush("Bad"); var parts = several ? Settings.Ways(text) : new[] { text }; string before = get();
+                if (parts.Length == 0 || parts.Any(x => VoiceListener.Normalize(x).Length < 3)) { msg.Text = "Use at least three letters."; return; }
+                if (parts.Length > 6) { msg.Text = "Six ways to say it are plenty. More would only cause mix-ups."; return; }
+                try
+                {
+                    var bad = await Task.Run(() => parts.SelectMany(VoiceListener.UnknownWords).ToList());
+                    if (bad.Count > 0) { msg.Text = $"The speech engine does not know \"{bad[0]}\". Use a normal English word or a common name."; return; }
+                    set_(text); var twice = S.Phrases().GroupBy(x => VoiceListener.Normalize(x.Item2)).FirstOrDefault(g => g.Select(x => x.Item1).Distinct().Count() > 1);
+                    if (twice != null) { set_(before); msg.Text = $"\"{twice.Key}\" is already used for something else."; return; }
+                    t.Text = text; app.SettingsChanged(); msg.Foreground = Ux.Brush("Good"); msg.Text = "Saved. Try it above.";
+                }
+                catch (Exception e) { msg.Text = e.Message; }
             }
-            catch (Exception e) { msg.Text = e.Message; }
+            t.LostKeyboardFocus += (_, _) => Go(); t.KeyDown += (_, e) => { if (e.Key == Key.Enter) Go(); }; return t;
         }
-        Row(p, "Name", "The word after \"Hey\". Longer, unusual words trigger by accident less often.", Word(S.WakeName, v => S.WakeName = v)); Row(p, "Command", "What you say after the name.", Word(S.Command, v => S.Command = v)); p.Children.Add(msg.M(0, 8, 0, 0));
+        Row(p, "Name", "The word after \"Hey\". Longer, unusual words trigger by accident less often.", Phrase(() => S.WakeName, v => S.WakeName = v, false));
+        Row(p, "Save a clip", "", Phrase(() => S.Command, v => S.Command = v, false));
+        Row(p, "Turn clipping on and off by voice", "While it is off, nothing is recorded. Encore only listens for the phrase that turns it back on.", Toggle(S.VoiceSwitch, v => S.VoiceSwitch = v, true));
+        if (S.VoiceSwitch)
+        {
+            Row(p, "Turn off", "Separate several phrases with commas.", Phrase(() => S.StopCommand, v => S.StopCommand = v, true), 330);
+            Row(p, "Turn on", "", Phrase(() => S.StartCommand, v => S.StartCommand = v, true), 330);
+        }
+        p.Children.Add(msg.M(0, 8, 0, 0)); w.OnTick();
         Head(p, "Behavior");
-        Row(p, "Sensitivity", "Relaxed if it misses you. Strict if it clips by accident.", Pick(S.Sensitivity, v => S.Sensitivity = v, ("Relaxed", Sensitivity.Relaxed), ("Balanced", Sensitivity.Balanced), ("Strict", Sensitivity.Strict)));
+        Row(p, "Sensitivity", "Relaxed if it misses you. Strict if it reacts by accident.", Pick(S.Sensitivity, v => S.Sensitivity = v, ("Relaxed", Sensitivity.Relaxed), ("Balanced", Sensitivity.Balanced), ("Strict", Sensitivity.Strict)));
         Row(p, "Leave my command out of the clip", "Ends voice clips just before you started speaking.", Toggle(S.CutCommand, v => S.CutCommand = v));
         return view;
     }
@@ -174,7 +193,7 @@ sealed class SettingsPages(MainWindow w)
             };
             Show(); Row(p, label, help, b, 180); p.Children.Add(err.M(0, 6, 0, 6));
         }
-        Key_("Save a clip", "", "clip", () => S.ClipHotkey, v => S.ClipHotkey = v); Key_("Turn the buffer on or off", "", "toggle", () => S.ToggleHotkey, v => S.ToggleHotkey = v);
+        Key_("Save a clip", "", "clip", () => S.ClipHotkey, v => S.ClipHotkey = v); Key_("Turn clipping on or off", "", "toggle", () => S.ToggleHotkey, v => S.ToggleHotkey = v);
         p.Children.Add(Ux.Text("Esc cancels. Backspace clears the shortcut.", "Sub").M(0, 8, 0, 0)); return view;
     }
 
@@ -190,7 +209,7 @@ sealed class SettingsPages(MainWindow w)
 
     public UIElement General()
     {
-        var (view, p) = Page("General", $"Encore {typeof(App).Assembly.GetName().Version!.ToString(3)}");
+        var (view, p) = Page("General", $"Encore {App.Version}"); if (app.Updates.Found != null) Updates(p);
         bool auto = false; try { auto = App.Autostart; } catch { }
         Row(p, "Start with Windows", "Starts quietly in the tray.", Toggle(auto, v => { try { App.Autostart = v; } catch (Exception e) { Log.Write("autostart: " + e.Message); } }));
         Row(p, "Start minimized", "", Toggle(S.StartMinimized, v => S.StartMinimized = v)); Row(p, "Keep running when closed", "The X button hides Encore in the tray.", Toggle(S.CloseToTray, v => S.CloseToTray = v));
@@ -199,17 +218,45 @@ sealed class SettingsPages(MainWindow w)
         Row(p, "Notification position", "", Pick(S.OverlayCorner, v => S.OverlayCorner = v, ("Top left", Corner.TopLeft), ("Top right", Corner.TopRight), ("Bottom left", Corner.BottomLeft), ("Bottom right", Corner.BottomRight)));
         Row(p, "Play a sound", "", Toggle(S.Sound, v => S.Sound = v)); Row(p, "Sound volume", "", Slide(S.SoundVolume, 0, 100, " %", v => S.SoundVolume = v)); p.Children.Add(Ux.Btn("Play test sound", () => Sounds.Play(true, S.SoundVolume)).M(0, 12, 0, 0)); ((FrameworkElement)p.Children[^1]).HorizontalAlignment = HorizontalAlignment.Left;
         Head(p, "Discord");
-        var ds = Ux.Text("", "Sub"); Row(p, "Show Encore on my Discord profile", "Shows that Encore is running and how many clips you saved. Never what you are recording.", Toggle(S.Discord, v => S.Discord = v));
-        if (DiscordPresence.DefaultAppId == "") Row(p, "Discord application ID", "From discord.com/developers/applications.", Input(S.DiscordAppId, "123456789012345678", v => S.DiscordAppId = new string(v.Where(char.IsDigit).ToArray())));
-        p.Children.Add(ds.M(0, 8, 0, 0)); w.OnTick = () => ds.Text = S.Discord ? app.Discord.Status : "";
+        var ds = Ux.Text("", "Sub"); Row(p, "Show the game I am clipping", "Your profile says \"Clipping VALORANT\" while you play, and \"Better than Medal\" otherwise. Other apps are never shown.", Toggle(S.Discord, v => S.Discord = v)); p.Children.Add(ds.M(0, 8, 0, 0));
+        w.OnTick = () => ds.Text = !S.Discord ? "" : app.Discord.Status == "Connected" ? "Connected to Discord" : app.Discord.Status;
+        if (app.Updates.Found == null) Updates(p);
         Head(p, "Help");
         var help = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 0) }; help.Children.Add(Ux.Btn("Open log", () => { try { System.Diagnostics.Process.Start("notepad.exe", Log.FilePath); } catch { } }));
         help.Children.Add(Ux.Btn("Reset all settings", () =>
         {
             if (MessageBox.Show(w, "Put every setting back to its default? Your clips and favorites are kept.", "Reset settings", MessageBoxButton.OKCancel, MessageBoxImage.None, MessageBoxResult.Cancel) != MessageBoxResult.OK) return;
-            app.S = new Settings { Favorites = S.Favorites, ClipFolder = S.ClipFolder, TrayHintShown = true }; app.BindKeys(); app.SettingsChanged(); w.RefreshPage();
+            app.S = new Settings { Favorites = S.Favorites, ClipFolder = S.ClipFolder, TrayHintShown = true, LastVersion = S.LastVersion }; app.BindKeys(); app.SettingsChanged(); w.RefreshPage();
         }).M(8, 0, 0, 0)); help.Children.Add(Ux.Btn("Quit Encore", () => app.Quit()).M(8, 0, 0, 0)); p.Children.Add(help);
         p.Children.Add(Ux.Text("Uses FFmpeg (GPL), Vosk (Apache 2.0) and NAudio (MIT). See LICENSES.txt.", "Sub").M(0, 22, 0, 0));
         return view;
+    }
+
+    void Updates(Panel p)
+    {
+        Head(p, "Updates"); var u = app.Updates; var say = Ux.Text("", "Sub"); var found = new StackPanel();
+        Button check = null!;
+        void Show()
+        {
+            found.Children.Clear(); var i = u.Found; check.Visibility = i == null ? Visibility.Visible : Visibility.Collapsed;
+            say.Text = i != null ? "" : u.Problem != "" ? u.Problem + "." : u.CheckedAt is { } t ? $"This is the newest version. Checked {Ux.Ago(t)}." : "";
+            if (i == null) return;
+            var list = new StackPanel(); found.Children.Add(new Border { Background = Ux.Brush("Panel"), CornerRadius = new CornerRadius(10), Padding = new Thickness(20, 16, 20, 18), Margin = new Thickness(0, 4, 0, 6), Child = list });
+            list.Children.Add(Ux.Text($"Encore {i.Version} is ready", "H2").M(0, 0, 0, 8)); list.Children.Add(MainWindow.Bullets(i.Notes)); var how = Ux.Text("", "Sub");
+            if (!u.CanInstall)
+            {
+                how.Text = "Encore is in a folder it may not change. Download the new version and extract it over this one. Your settings stay."; var page = Ux.Btn("Open the download page", () => App.Open(Updater.Page), "Primary"); page.HorizontalAlignment = HorizontalAlignment.Left; list.Children.Add(how.M(0, 12, 0, 12)); list.Children.Add(page); return;
+            }
+            how.Text = "Encore restarts by itself, which takes a few seconds. Your settings and clips stay."; Button go = null!;
+            go = Ux.Btn("Update now", async () =>
+            {
+                go.IsEnabled = false; how.Foreground = Ux.Brush("Muted");
+                try { await app.InstallUpdate(t => how.Text = t); }
+                catch (Exception e) { Log.Write("update: " + e); how.Text = e is System.Net.Http.HttpRequestException or OperationCanceledException ? "The download stopped. Check your connection and try again." : e.Message + (e.Message.EndsWith('.') ? "" : "."); how.Foreground = Ux.Brush("Bad"); go.IsEnabled = true; }
+            }, "Primary"); go.HorizontalAlignment = HorizontalAlignment.Left; list.Children.Add(how.M(0, 12, 0, 12)); list.Children.Add(go);
+        }
+        check = Ux.Btn("Check now", async () => { check.IsEnabled = false; say.Text = "Checking..."; await Task.Run(u.Check); app.UpdateFound(); check.IsEnabled = true; Show(); });
+        Row(p, "Check for updates automatically", "Asks GitHub for the version number. Nothing about you is sent, and nothing installs without your click.", Toggle(S.CheckUpdates, v => S.CheckUpdates = v));
+        p.Children.Add(found.M(0, 10, 0, 0)); check.HorizontalAlignment = HorizontalAlignment.Left; p.Children.Add(check.M(0, 2, 0, 0)); p.Children.Add(say.M(0, 8, 0, 0)); Show();
     }
 }

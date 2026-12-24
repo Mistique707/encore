@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 namespace Encore;
 
 /// One GOP (about a second) of MPEG-TS. Always starts on a keyframe, so any run of chunks is a valid stream.
@@ -40,12 +39,13 @@ sealed class Snapshot : IDisposable
     public void Dispose()
     {
         if (Interlocked.Exchange(ref disposed, 1) != 0) return;
-        lock (owner.Sync) foreach (var (c, _) in parts) { c.Readers--; owner.Drop(c); }
+        lock (owner.Sync) foreach (var (c, _) in parts) { if (--c.Readers == 0 && c.File != null) owner.FreeBlocks(c); owner.Drop(c); }
     }
 }
 
 /// Rolling buffer of encoded video. Memory blocks are pooled, so steady-state recording allocates nothing
-/// and never causes garbage-collection pauses. Long buffers spill finished chunks to disk.
+/// and never causes garbage-collection pauses. Long buffers spill finished chunks to disk. Memory use has a hard
+/// ceiling: if anything goes wrong (a stuck disk, a runaway encoder), the oldest video goes, never the PC.
 sealed class VideoBuffer
 {
     public const int BlockSize = 188 * 1394;
@@ -53,7 +53,6 @@ sealed class VideoBuffer
     public readonly object Sync = new();
     readonly LinkedList<Chunk> chunks = new();
     readonly Stack<byte[]> pool = new();
-    readonly BlockingCollection<Chunk> spill = new();
     readonly byte[] packet = new byte[188], pat = new byte[188], pmt = new byte[188];
     int fill, pmtPid = -1, blocksOut;
     bool havePat, havePmt, waitingKey = true;
@@ -61,6 +60,9 @@ sealed class VideoBuffer
 
     public double KeepSeconds = 40;
     public bool ToDisk;
+    /// An eighth of the PC's memory, between 0.5 and 2 GB.
+    public static readonly long RamLimit = Math.Clamp(GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / 8, 500_000_000, 2_000_000_000);
+    public long MaxRam = RamLimit;
     public double LastPts { get; private set; } = double.NegativeInfinity;
     public long Frames { get; private set; }
 
@@ -115,6 +117,7 @@ sealed class VideoBuffer
             double t = raw / 90000.0; t += Math.Round((Clock.Now - t) / Wrap) * Wrap;
             Frames++;
             if (keyframe && havePat && havePmt) NewChunk(t);
+            else if (!waitingKey && (long)blocksOut * BlockSize > MaxRam + 100_000_000) { Log.Write("buffer over its memory limit, starting over"); Clear(); } // an encoder without keyframes
             if (waitingKey) return;
             LastPts = t; chunks.Last!.Value.End = t;
         }
@@ -123,11 +126,11 @@ sealed class VideoBuffer
 
     void NewChunk(double t)
     {
-        if (!waitingKey && ToDisk && chunks.Last != null) { var done = chunks.Last.Value; done.Refs++; spill.Add(done); }
         waitingKey = false;
         chunks.AddLast(new Chunk { Start = t, End = t, Signature = signature });
         Append(pat); Append(pmt);
-        while (chunks.Count > 1 && chunks.First!.Next!.Value.Start < t - KeepSeconds) Evict();
+        while (chunks.Count > 1 && (chunks.First!.Next!.Value.Start < t - KeepSeconds || (long)blocksOut * BlockSize > MaxRam)) Evict();
+        if (ToDisk) Monitor.Pulse(Sync);
     }
 
     void Append(byte[] p)
@@ -147,32 +150,38 @@ sealed class VideoBuffer
         if (c.File != null) try { File.Delete(c.File); } catch { }
     }
 
-    void FreeBlocks(Chunk c)
+    internal void FreeBlocks(Chunk c)
     {
         if (c.Blocks == null) return;
-        foreach (var b in c.Blocks) { blocksOut--; if (pool.Count < 64) pool.Push(b); }
+        foreach (var b in c.Blocks) { blocksOut--; pool.Push(b); } // always reused, so there are never more blocks than were needed at once
         c.Blocks = null;
     }
 
+    /// Moves finished chunks to disk, oldest first. There is no queue: whatever it cannot keep up with simply stays in
+    /// memory until it is evicted.
     void SpillLoop()
     {
-        foreach (var c in spill.GetConsumingEnumerable())
+        double retryAt = 0;
+        while (true)
         {
+            Chunk? c = null;
+            lock (Sync)
+            {
+                if (ToDisk && Clock.Now >= retryAt) c = chunks.FirstOrDefault(x => x.File == null && x != chunks.Last!.Value);
+                if (c == null) { Monitor.Wait(Sync, ToDisk ? 1000 : Timeout.Infinite); continue; }
+                c.Refs++;
+            }
             try
             {
-                bool evicted; lock (Sync) evicted = c.Refs == 1;
-                if (!evicted)
+                var path = Path.Combine(Paths.Temp, Guid.NewGuid().ToString("N") + ".ts");
+                using (var f = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 1))
                 {
-                    var path = Path.Combine(Paths.Temp, Guid.NewGuid().ToString("N") + ".ts");
-                    using (var f = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 1))
-                    {
-                        int left = c.Length;
-                        foreach (var b in c.Blocks!) { int n = Math.Min(left, BlockSize); f.Write(b, 0, n); left -= n; }
-                    }
-                    lock (Sync) { c.File = path; if (c.Readers == 0) FreeBlocks(c); }
+                    int left = c.Length;
+                    foreach (var b in c.Blocks!) { int n = Math.Min(left, BlockSize); f.Write(b, 0, n); left -= n; }
                 }
+                lock (Sync) { c.File = path; if (c.Readers == 0) FreeBlocks(c); }
             }
-            catch (Exception e) { Log.Write("buffer spill failed, keeping chunk in memory: " + e.Message); }
+            catch (Exception e) { retryAt = Clock.Now + 30; Log.Write("buffer to disk failed, using memory: " + e.Message); }
             lock (Sync) Drop(c);
         }
     }

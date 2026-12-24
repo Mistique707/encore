@@ -10,13 +10,15 @@ static class Ffmpeg
     [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr j, IntPtr p);
     [DllImport("kernel32.dll")] static extern bool SetProcessInformation(IntPtr p, int c, int[] i, int l);
     [DllImport("gdi32.dll")] static extern int D3DKMTSetProcessSchedulingPriorityClass(IntPtr p, int cls);
-    static readonly IntPtr job = MakeJob();
+    // Capture normally needs about 300 MB. If a graphics driver leaks, it gets restarted instead of eating the PC's memory.
+    static readonly IntPtr capture = MakeJob(2L << 30), work = MakeJob(6L << 30);
 
-    static IntPtr MakeJob()
+    static IntPtr MakeJob(long maxBytes)
     {
         var j = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero);
-        var info = new byte[144];                       // JOBOBJECT_EXTENDED_LIMIT_INFORMATION (x64)
-        BitConverter.TryWriteBytes(info.AsSpan(16), 0x2000); // LimitFlags = KILL_ON_JOB_CLOSE
+        var info = new byte[144];                              // JOBOBJECT_EXTENDED_LIMIT_INFORMATION (x64)
+        BitConverter.TryWriteBytes(info.AsSpan(16), 0x2100);   // LimitFlags = KILL_ON_JOB_CLOSE | PROCESS_MEMORY
+        BitConverter.TryWriteBytes(info.AsSpan(112), maxBytes); // ProcessMemoryLimit
         SetInformationJobObject(j, 9, info, info.Length);
         return j;
     }
@@ -30,14 +32,14 @@ static class Ffmpeg
         {
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true,
             RedirectStandardInput = stdin, RedirectStandardOutput = stdout,
-            StandardErrorEncoding = System.Text.Encoding.UTF8, WorkingDirectory = Paths.App
+            StandardErrorEncoding = System.Text.Encoding.UTF8, WorkingDirectory = Paths.Root
         };
-        si.Environment["FREI0R_PATH"] = Path.Combine(Paths.App, "engine").Replace('\\', '/');
+        si.Environment["FREI0R_PATH"] = Path.Combine(Paths.Root, "engine").Replace('\\', '/');
         foreach (var a in args) si.ArgumentList.Add(a);
         var p = Process.Start(si)!;
         try
         {
-            AssignProcessToJobObject(job, p.Handle);
+            AssignProcessToJobObject(realtime ? capture : work, p.Handle);
             p.PriorityClass = realtime ? ProcessPriorityClass.AboveNormal : ProcessPriorityClass.BelowNormal;
             if (realtime)
             {

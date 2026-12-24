@@ -1,0 +1,8 @@
+Discord shows the game you are clipping, for example "Clipping VALORANT".
+Turn clipping off and on by voice: say your wake phrase, then "stop clipping" or "start clipping". Pause, resume, disable and enable work too.
+There is one clear on/off switch in the window, and the tray icon turns grey while clipping is off.
+Voice commands also work when you pause after the name.
+From now on, updates install with one click and keep your settings.
+When a headset disconnects, Encore waits for Windows to settle and never opens virtual streaming microphones.
+Memory use has a fixed limit, and recording pauses while the PC is locked or asleep.
+Games get their proper names, and other full-screen apps are no longer taken for games.

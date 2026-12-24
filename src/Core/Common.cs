@@ -14,20 +14,27 @@ static class Clock
 
 static class Paths
 {
-    public static readonly string App = AppContext.BaseDirectory;
+    /// The folder with Encore.exe, engine, voice and data. Encore's own libraries are in its "app" subfolder.
+    public static readonly string Root = FindRoot();
     public static readonly string Data = PickData();
     public static readonly string Temp = Make(Path.Combine(Data, "temp"));
     public static readonly string Thumbs = Make(Path.Combine(Data, "thumbs"));
-    public static string Ffmpeg => Path.Combine(App, "engine", "ffmpeg.exe");
+    public static string Ffmpeg => Path.Combine(Root, "engine", "ffmpeg.exe");
 
     static string Make(string p) { Directory.CreateDirectory(p); return p; }
+
+    static string FindRoot()
+    {
+        string b = AppContext.BaseDirectory, up = Path.GetFullPath(Path.Combine(b, ".."));
+        return Path.GetFileName(Path.TrimEndingDirectorySeparator(b)).Equals("app", StringComparison.OrdinalIgnoreCase) && File.Exists(Path.Combine(up, "Encore.exe")) ? up : b;
+    }
 
     /// Portable: everything lives next to the exe, unless that folder is read-only.
     static string PickData()
     {
         try
         {
-            var d = Make(Path.Combine(App, "data"));
+            var d = Make(Path.Combine(Root, "data"));
             var probe = Path.Combine(d, ".write");
             File.WriteAllText(probe, ""); File.Delete(probe);
             return d;
@@ -38,12 +45,14 @@ static class Paths
 
 static class Log
 {
-    static readonly object L = new();
+    static readonly object L = new(); static string last = ""; static int repeats;
     public static string FilePath => Path.Combine(Paths.Data, "encore.log");
     public static void Write(string msg)
     {
         lock (L)
         {
+            // A fault that repeats every second must not fill the log (or wear the disk).
+            if (msg == last) { if (++repeats is not (10 or 100 or 1000 or 10000)) return; msg += $"  (x{repeats})"; } else { last = msg; repeats = 1; }
             try
             {
                 var fi = new FileInfo(FilePath);

@@ -125,6 +125,8 @@ static class Ux
         var b = new Button { Content = content }; if (style != null) b.Style = Res<Style>(style);
         System.Windows.Automation.AutomationProperties.SetName(b, text); b.Click += (_, _) => click(); return b;
     }
+    /// Reacts to every way of flipping it: mouse, keyboard and screen readers (those do not click).
+    public static CheckBox Switch(bool on, Action<bool> set) { var c = new CheckBox { IsChecked = on }; c.Checked += (_, _) => set(true); c.Unchecked += (_, _) => set(false); return c; }
     public static T At<T>(this T e, int row, int col) where T : UIElement { Grid.SetRow(e, row); Grid.SetColumn(e, col); return e; }
     public static T M<T>(this T e, double l, double t, double r, double b) where T : FrameworkElement { e.Margin = new Thickness(l, t, r, b); return e; }
     public static string Size(long b) => b >= 1e9 ? $"{b / 1e9:0.0} GB" : $"{b / 1e6:0.#} MB";

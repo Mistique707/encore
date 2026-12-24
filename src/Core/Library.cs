@@ -117,15 +117,17 @@ static partial class Library
         finally { foreach (var f in Directory.GetFiles(Paths.Temp, Path.GetFileName(log) + "*")) try { File.Delete(f); } catch { } }
     }
 
+    static int busy; public static bool Busy => Volatile.Read(ref busy) > 0; // an export is running
+
     static async Task Encode(List<string> args, string dst, CancellationToken ct)
     {
-        string part = dst + ".part";
+        string part = dst + ".part"; Interlocked.Increment(ref busy);
         try
         {
             var (code, err) = await Ffmpeg.Run(new[] { "-loglevel", "error" }.Concat(args).Concat(new[] { "-movflags", "+faststart", "-f", "mp4", "-y", part }), null, ct);
             if (code != 0) throw new IOException(err.Trim());
             File.Move(part, dst, true);
         }
-        finally { try { File.Delete(part); } catch { } }
+        finally { Interlocked.Decrement(ref busy); try { File.Delete(part); } catch { } }
     }
 }

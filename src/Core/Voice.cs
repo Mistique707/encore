@@ -3,20 +3,22 @@ using System.Text.Json;
 using Vosk;
 namespace Encore;
 
+enum VoiceCommand { Clip, Stop, Start }
+
 /// Offline wake-phrase detector. A cheap level gate runs all the time; the speech model only runs while
 /// someone is actually talking. Nothing is stored or sent anywhere.
 sealed class VoiceListener : IDisposable
 {
-    // Sound-alikes the recogniser may pick instead, so near misses are not forced into the real phrase.
+    // Sound-alikes the recogniser may pick instead, so near misses are not forced into a real phrase.
     const string Decoys = "echo uncle keep flipped flip corey nova anchor and corner core on";
     const int Rate = 16000, Step = Rate / 10;
 
     readonly BlockingCollection<short[]> queue = new(200);
-    readonly Thread thread; readonly string name, command, phrase; readonly Sensitivity sens;
+    readonly Thread thread; readonly List<(VoiceCommand cmd, string text, string[] words)> phrases = new(); readonly string wake; readonly string[] wakeWords; readonly Sensitivity sens;
     volatile bool stop;
 
-    /// (phrase duration in seconds)
-    public event Action<double>? Triggered;
+    /// (what was said, phrase duration in seconds)
+    public event Action<VoiceCommand, double>? Triggered;
     public event Action<string>? Status;
     public bool Ready { get; private set; }
     public string Error { get; private set; } = "";
@@ -24,10 +26,11 @@ sealed class VoiceListener : IDisposable
 
     static readonly object ModelLock = new(); static Model? model; static int users;
 
-    public VoiceListener(string wakeName, string cmd, Sensitivity s)
+    public VoiceListener(string wakeName, IEnumerable<(VoiceCommand cmd, string text)> commands, Sensitivity s)
     {
-        name = Normalize(wakeName); command = Normalize(cmd); phrase = $"hey {name} {command}"; sens = s;
-        thread = new Thread(Loop) { IsBackground = true, Name = "voice" };
+        wake = "hey " + Normalize(wakeName); wakeWords = wake.Split(' ');
+        foreach (var (cmd, text) in commands) { string t = Normalize(text); if (t != "" && !phrases.Any(p => p.text == t)) phrases.Add((cmd, t, t.Split(' '))); }
+        sens = s; thread = new Thread(Loop) { IsBackground = true, Name = "voice" };
         thread.Start();
     }
 
@@ -40,7 +43,7 @@ sealed class VoiceListener : IDisposable
         {
             // Relative path: the native library cannot open paths with non-English characters.
             // The maths library otherwise reserves tens of MB for every CPU thread (over 1 GB on a 32-thread PC).
-            if (model == null) { Environment.SetEnvironmentVariable("OPENBLAS_NUM_THREADS", "1"); Vosk.Vosk.SetLogLevel(-1); Directory.SetCurrentDirectory(Paths.App); if (!File.Exists("voice/am/final.mdl")) throw new FileNotFoundException("The voice folder is missing. Extract the whole zip again."); model = new Model("voice"); }
+            if (model == null) { Environment.SetEnvironmentVariable("OPENBLAS_NUM_THREADS", "1"); Vosk.Vosk.SetLogLevel(-1); Directory.SetCurrentDirectory(Paths.Root); if (!File.Exists("voice/am/final.mdl")) throw new FileNotFoundException("The voice folder is missing. Extract the whole zip again."); model = new Model("voice"); }
             users++; return model;
         }
     }
@@ -84,8 +87,9 @@ sealed class VoiceListener : IDisposable
 
     string Grammar()
     {
-        var g = new List<string> { phrase, "[unk]" };
-        if (sens != Sensitivity.Relaxed) { var used = phrase.Split(' '); g.AddRange(Decoys.Split(' ').Where(d => !used.Contains(d))); }
+        // The parts on their own are in here too: they are heard for what they are instead of being forced into a whole phrase.
+        var g = phrases.Select(p => $"{wake} {p.text}").Concat(phrases.Select(p => p.text)).Append(wake).Append("[unk]").ToList();
+        if (sens != Sensitivity.Relaxed) { var used = phrases.SelectMany(p => p.words).Concat(wakeWords).ToHashSet(); g.AddRange(Decoys.Split(' ').Where(d => !used.Contains(d))); }
         return JsonSerializer.Serialize(g, new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
     }
 
@@ -96,14 +100,15 @@ sealed class VoiceListener : IDisposable
         catch (Exception e) { Error = e is FileNotFoundException ? e.Message : "Speech engine failed to load"; Log.Write("voice: " + e); Status?.Invoke(Error); return; }
         try
         {
-            var bad = phrase.Split(' ').Where(w => m.FindWord(w) < 0).ToList();
-            if (bad.Count > 0) { Error = $"The voice engine does not know the word \"{bad[0]}\". Pick another name."; Status?.Invoke(Error); return; }
+            var bad = wakeWords.Concat(phrases.SelectMany(p => p.words)).FirstOrDefault(w => m.FindWord(w) < 0);
+            if (bad != null) { Error = $"The voice engine does not know the word \"{bad}\". Pick another one on the Voice page."; Status?.Invoke(Error); return; }
             using var rec = new VoskRecognizer(m, Rate, Grammar()); rec.SetWords(true);
             Ready = true; Status?.Invoke("");
-            var pre = new Queue<short[]>(); double floor = 80; int quiet = 0, hits = 0; bool open = false;
+            var pre = new Queue<short[]>(); double floor = 80; int quiet = 0; bool open = false;
             while (!stop)
             {
                 if (!queue.TryTake(out var b, 250)) { if (open) { open = Hearing = false; rec.Reset(); } continue; }
+                now++;
                 // Loudest 20 ms slice decides whether there may be speech in this 100 ms block.
                 double loud = 0, soft = double.MaxValue;
                 for (int i = 0; i < Step; i += 320) { double e = 0; for (int j = i; j < i + 320; j++) e += b[j] * (double)b[j]; e = Math.Sqrt(e / 320); loud = Math.Max(loud, e); soft = Math.Min(soft, e); }
@@ -114,26 +119,34 @@ sealed class VoiceListener : IDisposable
                     pre.Enqueue(b); if (pre.Count > 7) pre.Dequeue();
                     if (!speech) continue;
                     open = Hearing = true; quiet = hits = 0; bool fired = false;
-                    while (pre.Count > 0 && !fired) fired = Step1(rec, pre.Dequeue(), ref hits);
+                    while (pre.Count > 0 && !fired) fired = Recognize(rec, pre.Dequeue());
                     pre.Clear(); continue;
                 }
-                Step1(rec, b, ref hits);
+                Recognize(rec, b);
                 quiet = speech ? 0 : quiet + 1;
                 if (quiet >= 9) { Evaluate(rec.FinalResult()); rec.Reset(); open = Hearing = false; hits = 0; }
             }
-            Ready = false;
         }
         catch (Exception e) { Error = "Voice stopped: " + e.Message; Log.Write("voice: " + e); Status?.Invoke(Error); }
         finally { Ready = false; ReleaseModel(); }
     }
 
-    /// Returns true if the phrase fired.
-    bool Step1(VoskRecognizer rec, short[] b, ref int hits)
+    int hits; string hitText = "";
+    int now, wakeAt = -1000; double wakeConf; // in blocks of 100 ms
+
+    /// "Hey Encore ... clip that": with a pause in between, the engine hears two sentences. They still belong together.
+    bool Woken => now - wakeAt < 35;
+
+    /// Returns true if a phrase fired.
+    bool Recognize(VoskRecognizer rec, short[] b)
     {
         if (rec.AcceptWaveform(b, b.Length)) { hits = 0; return Evaluate(rec.Result()); }
         // React while the phrase is still in the air instead of waiting for the end-of-sentence pause.
-        hits = rec.PartialResult().Contains(phrase) ? hits + 1 : 0;
-        if (hits < 2) return false;
+        string partial = rec.PartialResult(); var p = phrases.FirstOrDefault(p => partial.Contains($"{wake} {p.text}") || Woken && partial.Contains('"' + p.text));
+        if (p.text == null) { hits = 0; return false; }
+        hits = p.text == hitText ? hits + 1 : 1; hitText = p.text;
+        // The engine guesses a word before it is finished ("clipp-"). Give longer last words the time to end.
+        if (hits < 2 + Math.Max(0, (p.words[^1].Length - 3) / 2)) return false;
         hits = 0; bool ok = Evaluate(rec.FinalResult()); rec.Reset(); return ok;
     }
 
@@ -142,18 +155,21 @@ sealed class VoiceListener : IDisposable
         using var d = JsonDocument.Parse(json);
         if (!d.RootElement.TryGetProperty("result", out var arr)) return false;
         var words = arr.EnumerateArray().Select(e => (w: e.GetProperty("word").GetString()!, c: e.GetProperty("conf").GetDouble(), s: e.GetProperty("start").GetDouble(), e: e.GetProperty("end").GetDouble())).ToList();
-        var want = phrase.Split(' ');
-        for (int i = 0; i + want.Length <= words.Count; i++)
-        {
-            var part = words.GetRange(i, want.Length);
-            if (!part.Select(p => p.w).SequenceEqual(want)) continue;
-            double conf = part.Skip(1).Min(p => p.c), need = sens switch { Sensitivity.Relaxed => 0.3, Sensitivity.Strict => 0.9, _ => 0.5 };
-            double len = part[^1].e - part[0].s;
-            bool ok = conf >= need && len is > 0.45 and < 4;
-            Log.Write($"voice: heard phrase, confidence {conf:F2}, {len:F1}s, {(ok ? "accepted" : "rejected")}");
-            if (ok) Triggered?.Invoke(len); else Status?.Invoke("Heard something close, but not clearly enough");
-            return ok;
-        }
+        bool Has(int at, string[] what) => at >= 0 && at + what.Length <= words.Count && words.Skip(at).Take(what.Length).Select(x => x.w).SequenceEqual(what);
+        for (int i = Woken ? -wakeWords.Length : 0; i < words.Count; i++)
+            foreach (var p in phrases)
+            {
+                bool split = i == -wakeWords.Length; if (!split && !Has(i, wakeWords) || !Has(i + wakeWords.Length, p.words)) continue;
+                var said = words.GetRange(i + wakeWords.Length, p.words.Length); var name = split ? new() : words.GetRange(i + 1, wakeWords.Length - 1);
+                double conf = Math.Min(said.Min(x => x.c), split ? wakeConf : name.Min(x => x.c)), need = sens switch { Sensitivity.Relaxed => 0.3, Sensitivity.Strict => 0.9, _ => 0.5 };
+                double len = split ? (now - wakeAt) / 10.0 + 1.2 : said[^1].e - words[i].s;
+                bool ok = conf >= need && len is > 0.45 and < 5; wakeAt = -1000;
+                Log.Write($"voice: heard {p.cmd.ToString().ToLowerInvariant()}, confidence {conf:F2}, {len:F1}s, {(ok ? "accepted" : "rejected")}");
+                if (ok) Triggered?.Invoke(p.cmd, len); else Status?.Invoke("Heard something close, but not clearly enough");
+                return ok;
+            }
+        int end = words.Count - wakeWords.Length;
+        if (Has(end, wakeWords)) { wakeAt = now; wakeConf = words.Skip(end + 1).Min(x => x.c); }
         return false;
     }
 

@@ -42,6 +42,9 @@ sealed class Settings
     public string Command { get; set; } = "clip that";
     public Sensitivity Sensitivity { get; set; } = Sensitivity.Balanced;
     public bool CutCommand { get; set; } = false;
+    public bool VoiceSwitch { get; set; } = true;   // turn clipping on and off by voice
+    public string StopCommand { get; set; } = DefaultStop;   // several ways to say it, separated by commas
+    public string StartCommand { get; set; } = DefaultStart;
     // Hotkeys
     public string ClipHotkey { get; set; } = "F8";
     public string ToggleHotkey { get; set; } = "Ctrl+F8";
@@ -56,20 +59,35 @@ sealed class Settings
     public bool Sound { get; set; } = true;
     public int SoundVolume { get; set; } = 50;
     public bool Discord { get; set; } = true;
-    public string DiscordAppId { get; set; } = ""; // "" = the one built in
+    public bool CheckUpdates { get; set; } = true;
+    public string LastVersion { get; set; } = "";   // to show what is new once after an update
     public bool TrayHintShown { get; set; } = false;
     public List<string> Favorites { get; set; } = new();
 
     [JsonIgnore]
     public string Folder => !string.IsNullOrWhiteSpace(ClipFolder) ? ClipFolder :
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos) is { Length: > 0 } v ? v : Paths.App, "Encore");
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos) is { Length: > 0 } v ? v : Paths.Root, "Encore");
+
+    public const string DefaultStop = "stop clipping, pause clipping, disable clipping", DefaultStart = "start clipping, resume clipping, enable clipping";
+    public static string[] Ways(string command) => command.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+    public static string First(string command) => Ways(command).FirstOrDefault() ?? "";
+
+    /// Everything the voice engine listens for after "Hey" and the name.
+    public List<(VoiceCommand, string)> Phrases()
+    {
+        var l = new List<(VoiceCommand, string)> { (VoiceCommand.Clip, Command) };
+        if (VoiceSwitch) { l.AddRange(Ways(StopCommand).Select(x => (VoiceCommand.Stop, x))); l.AddRange(Ways(StartCommand).Select(x => (VoiceCommand.Start, x))); }
+        return l;
+    }
 
     static readonly JsonSerializerOptions J = new() { WriteIndented = true, Converters = { new JsonStringEnumConverter() } };
     static string FilePath => Path.Combine(Paths.Data, "settings.json");
 
+    [JsonIgnore] public bool IsNew = true;          // no settings file yet: a first start
+
     public static Settings Load()
     {
-        try { if (File.Exists(FilePath)) return (JsonSerializer.Deserialize<Settings>(File.ReadAllText(FilePath), J) ?? new()).Clean(); }
+        try { if (File.Exists(FilePath)) return (JsonSerializer.Deserialize<Settings>(File.ReadAllText(FilePath), J) ?? new()).Clean().Known(); }
         catch (Exception e)
         {
             Log.Write("settings unreadable, using defaults: " + e.Message);
@@ -77,6 +95,8 @@ sealed class Settings
         }
         return new();
     }
+
+    Settings Known() { IsNew = false; return this; }
 
     public Settings Clean()
     {
@@ -89,7 +109,9 @@ sealed class Settings
         SoundVolume = Math.Clamp(SoundVolume, 0, 100); MaxGb = Math.Max(0, MaxGb);
         if (string.IsNullOrWhiteSpace(WakeName)) WakeName = "Encore";
         if (string.IsNullOrWhiteSpace(Command)) Command = "clip that";
-        Display ??= ""; OutputDevice ??= ""; MicDevice ??= ""; ClipFolder ??= ""; ClipHotkey ??= ""; ToggleHotkey ??= ""; DiscordAppId ??= "";
+        if (string.IsNullOrWhiteSpace(StopCommand)) StopCommand = DefaultStop;
+        if (string.IsNullOrWhiteSpace(StartCommand)) StartCommand = DefaultStart;
+        Display ??= ""; OutputDevice ??= ""; MicDevice ??= ""; ClipFolder ??= ""; ClipHotkey ??= ""; ToggleHotkey ??= ""; LastVersion ??= "";
         ExtraGames ??= new(); IgnoredApps ??= new(); Favorites ??= new();
         return this;
     }
@@ -99,7 +121,7 @@ sealed class Settings
         try
         {
             var tmp = FilePath + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(this, J));
+            using (var f = new FileStream(tmp, FileMode.Create)) { f.Write(JsonSerializer.SerializeToUtf8Bytes(this, J)); f.Flush(true); } // on the disk before it replaces the old file, in case the power fails
             File.Move(tmp, FilePath, true);
         }
         catch (Exception e) { Log.Write("settings save failed: " + e.Message); }

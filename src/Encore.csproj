@@ -11,7 +11,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AssemblyName>Encore</AssemblyName>
     <RootNamespace>Encore</RootNamespace>
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
     <Product>Encore</Product>
     <AssemblyTitle>Encore</AssemblyTitle>
     <ApplicationIcon>..\assets\encore.ico</ApplicationIcon>
@@ -29,6 +29,7 @@
     <Using Remove="System.Drawing" />
     <Using Include="System.IO" />
     <Resource Include="..\assets\encore.ico" Link="encore.ico" />
+    <EmbeddedResource Include="whatsnew.txt" LogicalName="Encore.whatsnew.txt" />
     <InternalsVisibleTo Include="EncoreTests" />
   </ItemGroup>
 </Project>

@@ -17,6 +17,9 @@ sealed class Recorder
     public DisplayInfo? Display { get; private set; }
     public (int w, int h) Size { get; private set; }
     public int Restarts { get; private set; }
+    public bool OnDisk => Buffer.ToDisk;
+    /// Private memory of the capture process in MB (0 when it is not running).
+    public long CaptureMb { get { try { var p = proc; if (p == null) return 0; p.Refresh(); return p.PrivateMemorySize64 >> 20; } catch { return 0; } } }
     public event Action? Changed;
 
     Thread? thread; volatile bool stop; volatile Process? proc; Settings s = new(); IntPtr monitor;
@@ -41,6 +44,19 @@ sealed class Recorder
     }
 
     void Kill() { try { proc?.Kill(); } catch { } }
+
+    /// The display setup changed: try again now instead of waiting out the current pause.
+    public void Nudge() { if (State is RecState.Starting or RecState.Error) wake.Set(); }
+
+    /// Returns early (and true) after Nudge or Stop.
+    bool Pause(int ms) { bool woken = wake.Wait(ms); if (woken && !stop) wake.Reset(); return woken; }
+
+    /// A buffer that would need more memory than Encore allows itself goes to disk, whatever the setting says.
+    public static bool UsesDisk(Settings s, int bitrate)
+    {
+        double need = (s.ClipSeconds + s.ExtraSeconds + 6) * (bitrate / 8.0);
+        return s.Storage == BufferStorage.Disk || s.Storage == BufferStorage.Auto && need > 400e6 || need * 1.2 > VideoBuffer.RamLimit;
+    }
 
     /// "1080p" limits the shorter side; never upscales.
     public static (int w, int h) OutputSize(int height, int dw, int dh)
@@ -86,7 +102,7 @@ sealed class Recorder
     static string GpuColor(DisplayInfo d)
     {
         if (colors.TryGetValue(d.Gpu, out var known)) return known;
-        string tmp = Path.Combine(Paths.Temp, "color.raw"), res = "range=tv:colorspace=bt709";
+        string tmp = Path.Combine(Paths.Temp, Guid.NewGuid().ToString("N") + ".raw"), res = "range=tv:colorspace=bt709";
         try
         {
             var (code, err) = Ffmpeg.Run(new[] { "-loglevel", "error", "-init_hw_device", $"d3d11va=dx:{d.Adapter}", "-filter_hw_device", "dx", "-filter_complex",
@@ -99,33 +115,34 @@ sealed class Recorder
             res = $"range={(full ? "pc" : "tv")}:colorspace={(hd ? "bt709" : "smpte170m")}";
             Log.Write($"colour check on {d.Gpu}: white {white}, red {red} -> {res}");
         }
-        catch (Exception e) { Log.Write("colour check: " + e.Message); }
+        catch (Exception e) { Log.Write("colour check: " + e.Message); return res; } // not remembered, so the next start checks again
         finally { try { File.Delete(tmp); } catch { } }
         return colors[d.Gpu] = res;
     }
 
     void Loop()
     {
-        int idx = 0, fails = 0;
+        int idx = 0, fails = 0, faults = 0, rounds = 0;
         while (!stop)
         {
             try
             {
                 var d = Displays.Pick(s.Display, monitor);
-                if (d == null) { Set(RecState.Error, "No display found"); wake.Wait(2000); continue; }
+                if (d == null) { Set(RecState.Error, "No display found"); Pause(5000); continue; }
                 Display = d;
                 var (w, h) = Size = OutputSize(s.Height, d.W, d.H);
                 int rate = s.Bitrate(w, h);
-                double need = (s.ClipSeconds + s.ExtraSeconds) * (rate / 8.0);
-                Buffer.ToDisk = s.Storage == BufferStorage.Disk || s.Storage == BufferStorage.Auto && need > 400e6;
+                Buffer.ToDisk = UsesDisk(s, rate);
 
                 var list = Candidates(d, w, h, rate);
                 string key = $"{d.Gpu}|{s.Codec}|{s.Encoder}";
                 if (goodKey == key && fails < 5) { int k = list.FindIndex(c => c.Name == goodName); if (k >= 0) idx = k; }
                 if (idx >= list.Count)
                 {
+                    // Every encoder failed. Starting programs over and over would only stress a struggling driver, so slow down.
                     idx = 0; fails = 0; goodKey = "";
-                    Set(RecState.Error, "Screen capture could not start. Trying again."); wake.Wait(4000); continue;
+                    Set(RecState.Error, "Screen capture could not start. Trying again."); if (Pause(Math.Min(60_000, 4000 << Math.Min(rounds++, 4)))) rounds = 0;
+                    continue;
                 }
                 var cand = list[idx];
                 if (State is not (RecState.Running or RecState.Error)) Set(RecState.Starting);
@@ -136,19 +153,21 @@ sealed class Recorder
                 Log.Write($"capture ended after {ran:F1}s, {frames} frames, {cand.Name}: {log}");
                 if (frames > 0)
                 {
-                    goodKey = key; goodName = cand.Name; fails = ran > 5 ? 0 : fails + 1;
-                    wake.Wait(fails == 0 ? 100 : 400 * Math.Min(fails, 6));
+                    goodKey = key; goodName = cand.Name; fails = ran > 5 ? 0 : fails + 1; faults = rounds = 0;
+                    Pause(fails == 0 ? 100 : fails <= 3 ? 400 * fails : Math.Min(30_000, 400 << Math.Min(fails - 1, 7)));
                 }
                 else
                 {
                     fails++;
                     // Capture failures (lock screen, UAC prompt, display switch) are temporary; encoder failures are not.
                     if (!capture || fails % 12 == 0) idx++;
-                    if (capture) Set(RecState.Starting, "Waiting for the display");
-                    wake.Wait(capture ? 600 : 100);
+                    if (!capture) { Pause(100); continue; }
+                    // Windows lets four programs record the screen at a time.
+                    Set(RecState.Starting, log.Contains("Too many open duplication") ? "Too many apps are recording the screen. Close one of them." : "Waiting for the display");
+                    if (Pause(++faults <= 3 ? 500 : Math.Min(15_000, 500 << Math.Min(faults - 3, 5)))) faults = 0;
                 }
             }
-            catch (Exception e) { Log.Write("recorder: " + e); Set(RecState.Error, e.Message); wake.Wait(2000); }
+            catch (Exception e) { Log.Write("recorder: " + e); Set(RecState.Error, e.Message); Pause(5000); }
         }
     }
 

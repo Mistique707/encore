@@ -50,18 +50,32 @@ sealed class AudioTrack
 
     public short[] Read(double start, double seconds)
     {
-        var res = new short[(int)Math.Round(seconds * Rate) * Channels];
+        var res = new short[(int)Math.Round(seconds * Rate) * Channels]; Copy((long)Math.Round(start * Rate), res); return res;
+    }
+
+    /// Fills `res` with the samples from position `s` on. Anything the ring does not have stays silent.
+    void Copy(long s, Span<short> res)
+    {
+        res.Clear();
         lock (L)
         {
-            if (cursor < 0) return res;
-            long s = (long)Math.Round(start * Rate), lo = Math.Max(first, cursor - frames), count = res.Length / Channels;
+            if (cursor < 0) return;
+            long lo = Math.Max(first, cursor - frames), count = res.Length / Channels;
             for (long i = Math.Max(0, lo - s); i < count && s + i < cursor;)
             {
                 int o = (int)((s + i) % frames); int n = (int)Math.Min(Math.Min(count - i, cursor - s - i), frames - o);
-                Array.Copy(ring, o * Channels, res, i * Channels, n * Channels); i += n;
+                ring.AsSpan(o * Channels, n * Channels).CopyTo(res[(int)(i * Channels)..]); i += n;
             }
         }
-        return res;
+    }
+
+    /// Streams a stretch of the ring straight into a WAV file, so long clips need no large temporary arrays.
+    public void Save(string path, double start, double seconds)
+    {
+        long from = (long)Math.Round(start * Rate); int total = (int)Math.Round(seconds * Rate); var part = new short[Rate / 2 * Channels];
+        using var w = new BinaryWriter(new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read, 1 << 16));
+        Wav.Header(w, total * Channels * 2, Channels, Rate);
+        for (int done = 0; done < total;) { int n = Math.Min(Rate / 2, total - done); var s = part.AsSpan(0, n * Channels); Copy(from + done, s); w.Write(MemoryMarshal.AsBytes(s)); done += n; }
     }
 }
 
@@ -101,36 +115,74 @@ sealed class AudioSource : IDisposable
 
     void Loop()
     {
-        string lastErr = "";
+        int fails = 0; bool settled = true;
         while (!stop)
         {
-            try { Capture(); Error = lastErr = ""; }
+            double began = Clock.Now;
+            try
+            {
+                string? id = settled ? Target() : Settle(); if (stop) return;
+                if (id == null) throw new InvalidOperationException(loopback ? "no output device" : "no microphone");
+                Capture(id); settled = true; fails = 0;
+            }
             catch (Exception e)
             {
                 bool denied = e is UnauthorizedAccessException || e.HResult == unchecked((int)0x80070005);
                 Error = denied ? "Windows is blocking microphone access. Allow desktop apps under Settings > Privacy > Microphone."
                     : loopback ? "No sound output device" : "No microphone found";
-                if (e.Message != lastErr) { lastErr = e.Message; Log.Write($"{thread.Name}: {e.Message}"); }
-                for (int i = 0; i < 10 && !stop; i++) Thread.Sleep(100);
+                Log.Write($"{thread.Name}: {(e.HResult == unchecked((int)0x88890004) ? "device disconnected or changed" : e.Message)}");
+                if (Clock.Now - began > 30) fails = 0;
+                settled = false; Nap(Math.Min(e is InvalidOperationException ? 3 : 15, 1 << Math.Min(fails++, 4)));
             }
         }
     }
 
-    string? DefaultId(MMDeviceEnumerator e)
+    void Nap(double seconds) { for (double until = Clock.Now + seconds; !stop && Clock.Now < until;) Thread.Sleep(50); }
+
+    /// After a headset drops out, Windows reshuffles its devices for a few seconds, and opening streams in the middle of
+    /// that can crash weak drivers. Wait until the same device has been the right one for a while.
+    string? Settle()
     {
-        var flow = loopback ? DataFlow.Render : DataFlow.Capture;
-        if (!e.HasDefaultAudioEndpoint(flow, Role.Console)) return null;
-        using var d = e.GetDefaultAudioEndpoint(flow, Role.Console); return d.ID;
+        string? id = null; double since = 0, start = Clock.Now;
+        while (!stop)
+        {
+            string? now = null; try { now = Target(); } catch { }
+            if (now != id || now == null) { id = now; since = Clock.Now; }
+            if (id != null && Clock.Now - since >= 3) return id;
+            if (id == null && Clock.Now - start > 3) return null;
+            Nap(0.25);
+        }
+        return null;
     }
 
-    void Capture()
+    // Streaming software installs these. They only carry sound during a stream, yet Windows picks one as the default
+    // microphone when a headset disconnects. Encore would hear nothing, and their drivers are old, so leave them alone.
+    internal static bool IsStreamingStandIn(string name) => new[] { "Steam Streaming", "Oculus Virtual Audio", "Virtual Desktop Audio", "Parsec Virtual", "Sunshine Virtual" }.Any(x => name.Contains(x, StringComparison.OrdinalIgnoreCase));
+
+    // Reading a device's name opens a registry key that is only closed by the next garbage collection, and Target runs every
+    // two seconds. So each device's name is read once.
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> real = new();
+    static bool IsReal(MMDevice d) => real.GetOrAdd(d.ID, _ => !IsStreamingStandIn(d.FriendlyName));
+
+    /// The device to use now: the chosen one, else the Windows default, else (for microphones) any real one.
+    string? Target()
     {
-        using var en = new MMDeviceEnumerator();
-        MMDevice? dev = null;
-        if (deviceId != "") try { dev = en.GetDevice(deviceId); if (dev.State != DeviceState.Active) { dev.Dispose(); dev = null; } } catch { dev = null; }
-        bool followDefault = dev == null; // chosen device is missing: use the default until it returns
-        dev ??= en.GetDefaultAudioEndpoint(loopback ? DataFlow.Render : DataFlow.Capture, Role.Console);
-        using var _ = dev; string id = dev.ID; DeviceName = dev.FriendlyName;
+        using var en = new MMDeviceEnumerator(); var flow = loopback ? DataFlow.Render : DataFlow.Capture;
+        if (deviceId != "") try { using var d = en.GetDevice(deviceId); if (d.State == DeviceState.Active) return d.ID; } catch { }
+        foreach (var role in new[] { Role.Console, Role.Communications })
+        {
+            if (!en.HasDefaultAudioEndpoint(flow, role)) continue;
+            using var d = en.GetDefaultAudioEndpoint(flow, role); if (loopback || IsReal(d)) return d.ID;
+        }
+        string? found = null;
+        foreach (var d in en.EnumerateAudioEndPoints(flow, DeviceState.Active)) { if (found == null && IsReal(d)) found = d.ID; d.Dispose(); }
+        return found;
+    }
+
+    /// Runs until the device goes away or another one becomes the right one.
+    void Capture(string id)
+    {
+        using var en = new MMDeviceEnumerator(); using var dev = en.GetDevice(id); DeviceName = dev.FriendlyName;
 
         using var client = dev.AudioClient;
         var fmt = new WaveFormat(AudioTrack.Rate, 16, channels);
@@ -139,7 +191,7 @@ sealed class AudioSource : IDisposable
         client.Initialize(AudioClientShareMode.Shared, flags, 2_000_000, 0, fmt, Guid.Empty);
         var cap = client.AudioCaptureClient; client.Start(); Error = "";
         Log.Write($"{thread.Name}: {DeviceName}");
-        short[] zeros = Array.Empty<short>(); double nextCheck = Clock.Now + 2;
+        short[] zeros = Array.Empty<short>(); double nextCheck = Clock.Now + 2; string? next = null;
         try
         {
             while (!stop)
@@ -164,15 +216,10 @@ sealed class AudioSource : IDisposable
                     }
                     cap.ReleaseBuffer(n);
                 }
-                if (Clock.Now > nextCheck)
-                {
-                    nextCheck = Clock.Now + 2;
-                    if (followDefault)
-                    {
-                        if (DefaultId(en) != id) return;
-                        if (deviceId != "") try { using var d = en.GetDevice(deviceId); if (d.State == DeviceState.Active) return; } catch { }
-                    }
-                }
+                if (Clock.Now < nextCheck) continue;
+                nextCheck = Clock.Now + 2; string? want = Target();
+                if (want != null && want != id && want == next) return; // the same new device twice in a row: switch to it
+                next = want == id ? null : want;
             }
         }
         finally { try { client.Stop(); } catch { } }
@@ -183,15 +230,10 @@ sealed class AudioSource : IDisposable
 
 static class Wav
 {
-    public static void Write(string path, short[] pcm, int channels, int rate)
+    public static void Header(BinaryWriter w, int bytes, int channels, int rate)
     {
-        using var w = new BinaryWriter(File.Create(path)); Write(w, pcm, channels, rate);
-    }
-    public static void Write(BinaryWriter w, short[] pcm, int channels, int rate)
-    {
-        int bytes = pcm.Length * 2;
         w.Write("RIFF"u8); w.Write(36 + bytes); w.Write("WAVEfmt "u8); w.Write(16); w.Write((short)1); w.Write((short)channels);
         w.Write(rate); w.Write(rate * channels * 2); w.Write((short)(channels * 2)); w.Write((short)16); w.Write("data"u8); w.Write(bytes);
-        w.Write(MemoryMarshal.AsBytes(pcm.AsSpan()));
     }
+    public static void Write(BinaryWriter w, short[] pcm, int channels, int rate) { Header(w, pcm.Length * 2, channels, rate); w.Write(MemoryMarshal.AsBytes(pcm.AsSpan())); }
 }
