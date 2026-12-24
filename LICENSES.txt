@@ -1,0 +1,25 @@
+Encore bundles these open-source components:
+
+FFmpeg n8.0 (engine folder)
+  Built with GPL components (x264, x265 and others), licensed under the GNU GPL version 3.
+  https://www.gnu.org/licenses/gpl-3.0.html
+  Unmodified build "n8.0-23-gd1f31a829d-20251022" by https://github.com/BtbN/FFmpeg-Builds
+  Source code: https://github.com/FFmpeg/FFmpeg (commit d1f31a829d) and the build scripts at the address above.
+  Encore runs ffmpeg.exe as a separate program.
+
+Vosk 0.3.38 speech recognition, and the vosk-model-small-en-us-0.15 model (voice folder)
+  Apache License 2.0. https://github.com/alphacep/vosk-api  https://www.apache.org/licenses/LICENSE-2.0
+
+NAudio 2.2.1
+  MIT License. Copyright 2020 Mark Heath. https://github.com/naudio/NAudio
+
+.NET 8 runtime and Windows Presentation Foundation
+  MIT License. Copyright .NET Foundation and Contributors. https://github.com/dotnet/runtime
+
+MIT License text:
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+  documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+  rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit
+  persons to whom the Software is furnished to do so, subject to the following conditions: The above copyright notice
+  and this permission notice shall be included in all copies or substantial portions of the Software. THE SOFTWARE IS
+  PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
