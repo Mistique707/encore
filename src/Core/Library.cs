@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -14,19 +15,62 @@ sealed class Clip
 static partial class Library
 {
     [GeneratedRegex(@"Duration: (\d+):(\d+):(\d+\.\d+)")] private static partial Regex DurRx();
+    /// How Encore names its files: "VALORANT 2026-12-24 19-14-54", sometimes followed by "trim", "10MB" or "(2)".
+    [GeneratedRegex(@"^(\S.*?) \d{4}-\d\d-\d\d \d\d-\d\d-\d\d")] private static partial Regex OwnName();
     static string N(double d) => d.ToString("F3", CultureInfo.InvariantCulture);
 
     public static List<Clip> Scan(string folder)
     {
         var res = new List<Clip>();
         if (!Directory.Exists(folder)) return res;
-        var opt = new EnumerationOptions { RecurseSubdirectories = true, MaxRecursionDepth = 2, IgnoreInaccessible = true };
+        folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder)); var opt = new EnumerationOptions { RecurseSubdirectories = true, MaxRecursionDepth = 2, IgnoreInaccessible = true };
         foreach (var f in new DirectoryInfo(folder).EnumerateFiles("*.mp4", opt))
         {
-            string parent = f.Directory!.FullName.TrimEnd('\\');
-            res.Add(new Clip { Path = f.FullName, Date = f.LastWriteTime, Size = f.Length, Game = parent.Equals(folder.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase) ? "Other" : f.Directory.Name });
+            bool top = Path.TrimEndingDirectorySeparator(f.Directory!.FullName).Equals(folder, StringComparison.OrdinalIgnoreCase); // not in the folder of a game
+            res.Add(new Clip { Path = f.FullName, Date = f.LastWriteTime, Size = f.Length, Game = !top ? f.Directory.Name : OwnName().Match(f.Name) is { Success: true } m ? m.Groups[1].Value : GameIn(f.FullName, f.Length) is { Length: > 0 } g ? g : "Other" });
         }
         return res.OrderByDescending(c => c.Date).ToList();
+    }
+
+    /// What a clip is called on its card: its own name once it was renamed, else the game, or the time where the game is already given.
+    public static string Title(Clip c, string time, bool underItsGame)
+    {
+        var m = OwnName().Match(c.Name); if (!m.Success || !m.Groups[1].Value.Equals(c.Game, StringComparison.OrdinalIgnoreCase)) return c.Name;
+        string rest = c.Name[m.Length..].Trim(); return (underItsGame ? time : c.Game) + (rest == "" ? "" : $" ({rest.Trim('(', ')')})");
+    }
+
+    /// The newest clips first, game by game. What is not from a game comes last.
+    public static List<(string game, List<Clip> clips)> ByGame(IEnumerable<Clip> newestFirst) =>
+        newestFirst.GroupBy(c => c.Game, StringComparer.OrdinalIgnoreCase).OrderBy(g => g.Key == "Other" ? 2 : g.Key == "Desktop" ? 1 : 0).Select(g => (g.Key, g.ToList())).ToList();
+
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> made = new();
+    /// The game Encore wrote into a clip, or "" for a file from another program.
+    static string GameIn(string path, long size) => made.GetOrAdd($"{path}|{size}", _ =>
+    {
+        try
+        {
+            using var f = File.OpenRead(path); var h = new byte[16];
+            for (long at = 0; at + 16 <= f.Length;)
+            {
+                f.Position = at; f.ReadExactly(h); long n = BinaryPrimitives.ReadUInt32BigEndian(h); if (n == 1) n = BinaryPrimitives.ReadInt64BigEndian(h.AsSpan(8)); if (n < 8) return "";
+                if (!h.AsSpan(4, 4).SequenceEqual("moov"u8)) { at += n; continue; }
+                if (n > 50_000_000) return ""; var b = new byte[n]; f.Position = at; f.ReadExactly(b); return Tag(b, "cmt") == "Encore" ? ClipWriter.SafeName(Tag(b, "nam")) : "";
+            }
+        }
+        catch { }
+        return "";
+    });
+    static string Tag(byte[] b, string name)
+    {
+        int i = b.AsSpan().LastIndexOf(new byte[] { 0xA9, (byte)name[0], (byte)name[1], (byte)name[2] }); if (i < 0 || i + 20 > b.Length) return "";
+        int n = BinaryPrimitives.ReadInt32BigEndian(b.AsSpan(i + 4)) - 16; return n > 0 && i + 20 + n <= b.Length ? Encoding.UTF8.GetString(b, i + 20, n) : "";
+    }
+
+    /// True for clips Encore made and named itself. Other recorders may use the same folder, even with similar names.
+    public static bool Own(Clip c)
+    {
+        var m = OwnName().Match(c.Name);
+        return m.Success && (Path.GetFileName(Path.GetDirectoryName(c.Path)) == m.Groups[1].Value || GameIn(c.Path, c.Size) != "");
     }
 
     static string Key(Clip c) => Convert.ToHexString(SHA1.HashData(Encoding.UTF8.GetBytes($"{c.Path.ToLowerInvariant()}|{c.Size}")))[..20];
@@ -68,8 +112,7 @@ static partial class Library
         {
             if (total <= max) break;
             if (s.Favorites.Contains(c.Path, StringComparer.OrdinalIgnoreCase)) continue;
-            // Only ever touch files this app named itself.
-            if (!Regex.IsMatch(c.Name, @"\d{4}-\d\d-\d\d \d\d-\d\d-\d\d")) continue;
+            if (!Own(c)) continue;
             if (Recycle(c.Path)) { total -= c.Size; removed++; Log.Write("storage limit: recycled " + c.Path); }
         }
         return removed;

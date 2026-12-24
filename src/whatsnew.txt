@@ -1,8 +1,7 @@
-Discord shows the game you are clipping, for example "Clipping VALORANT". Games from outside the big stores are recognized too.
-Turn clipping off and on by voice: say your wake phrase, then "stop clipping" or "start clipping". Pause, resume, disable and enable work too.
-There is one clear on/off switch in the window, and the tray icon turns grey while clipping is off.
-Updates install with one click and keep your settings, even when an internet provider blocks one of GitHub's servers.
-When a headset disconnects, Encore waits for Windows to settle and never opens virtual streaming microphones.
-Memory use has a fixed limit, and recording pauses while the PC is locked or asleep.
-The first start on a slow PC takes its time instead of settling for a slower encoder.
-Games get their proper names, and other full-screen apps are no longer taken for games.
+The Clips page has a section for every game. Prefer one long list? Turn off "Separate clips by game" on the Storage page. New clips then also go into one folder.
+Smoother recordings: frames are captured right on time, even at 144 fps or while a game keeps the graphics card fully busy.
+Encore no longer needs the small helper file that Windows blocked on some PCs (Smart App Control). Recording failed there because of it.
+Speech recognition reserves several hundred MB less memory.
+If Windows blocks one of Encore's files, or one is damaged, the app now says so.
+The storage limit only removes clips that Encore made. Before, it could also pick recordings of other programs in the same folder if their names looked alike.
+Move Encore out of Program Files and it takes your settings along.

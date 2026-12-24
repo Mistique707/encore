@@ -199,10 +199,11 @@ sealed class SettingsPages(MainWindow w)
 
     public UIElement Storage()
     {
-        var (view, p) = Page("Storage", "Clips are normal MP4 files, sorted into a folder per game."); var path = Ux.Text(S.Folder, "Sub"); var used = Ux.Text("Counting...", "Sub");
+        var (view, p) = Page("Storage", "Clips are normal MP4 files."); var path = Ux.Text(S.Folder, "Sub"); var used = Ux.Text("Counting...", "Sub");
         async void Count() { var f = S.Folder; try { var c = await Task.Run(() => Library.Scan(f)); var root = Path.GetPathRoot(Path.GetFullPath(f)); string free = root != null && new DriveInfo(root) is { IsReady: true } d ? $" {Ux.Size(d.AvailableFreeSpace)} free on {d.Name}" : ""; used.Text = $"{c.Count} clips, {Ux.Size(c.Sum(x => x.Size))}.{free}"; } catch (Exception e) { used.Text = e.Message; } }
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, Children = { Ux.Btn("Change", () => { var d = new Microsoft.Win32.OpenFolderDialog { InitialDirectory = Directory.Exists(S.Folder) ? S.Folder : "", Title = "Where should clips go?" }; if (d.ShowDialog(w) != true) return; try { var probe = Path.Combine(d.FolderName, ".encore"); File.WriteAllText(probe, ""); File.Delete(probe); S.ClipFolder = d.FolderName; app.SettingsChanged(); path.Text = S.Folder; Count(); } catch { used.Text = "Encore cannot write to that folder. Pick another."; } }), Ux.Btn("Open", () => App.OpenFolder(S.Folder)).M(8, 0, 0, 0) } };
         Row(p, "Clips folder", "", buttons, 0); p.Children.Add(path.M(0, 10, 0, 0)); p.Children.Add(used.M(0, 4, 0, 10)); Count();
+        Row(p, "Separate clips by game", "Every game gets its own section on the Clips page, and new clips go into a folder per game. Off puts everything in one list and one folder. Clips you already have are not moved.", Toggle(S.SeparateByGame, v => S.SeparateByGame = v));
         Row(p, "Storage limit", "Over the limit, the oldest clips go to the Recycle Bin. Favorites are always kept.", Pick(S.MaxGb, v => S.MaxGb = v, ("No limit", 0), ("5 GB", 5), ("10 GB", 10), ("25 GB", 25), ("50 GB", 50), ("100 GB", 100), ("250 GB", 250)));
         return view;
     }

@@ -51,6 +51,7 @@ sealed class Settings
     // Storage
     public string ClipFolder { get; set; } = "";
     public int MaxGb { get; set; } = 0;             // 0 = unlimited
+    public bool SeparateByGame { get; set; } = true; // a folder and a section on the Clips page for every game
     // App
     public bool StartMinimized { get; set; } = false;
     public bool CloseToTray { get; set; } = true;

@@ -3,12 +3,17 @@ ENCORE - say "Hey Encore, clip that"
 
 START
 1. Right-click the zip and choose "Extract All". Do not run it from inside the zip.
-2. Open the Encore folder and run Encore.exe.
+2. Put the Encore folder anywhere you like, such as Documents, open it and run Encore.exe.
+   Not in Program Files: Encore may not change files there, so it could not update itself.
 3. Windows may show "Windows protected your PC", because the app is not signed.
    Click "More info", then "Run anyway".
 4. Play. Say "Hey Encore, clip that" or press F8. The last 30 seconds are saved to Videos\Encore.
 
 Closing the window keeps Encore running in the tray, next to the clock. Right-click the icon there to quit.
+
+YOUR CLIPS
+The Clips page has a section for every game, and every game has its own folder. To keep all clips in one list and one
+folder, turn off "Separate clips by game" on the Storage page.
 
 TURN IT OFF AND ON
 Say "Hey Encore, stop clipping" and "Hey Encore, start clipping", press Ctrl+F8, or use the switch in the window.
@@ -31,6 +36,8 @@ IF SOMETHING IS WRONG
 - F8 does nothing: another app (Medal, for example) uses F8. Pick another key on the Hotkeys page.
 - The game is black in clips: set the game to Borderless or Fullscreen Windowed.
 - Protected video (Netflix and similar) is always black. That is by design in Windows.
+- Encore says that Windows blocks a part of it: that is Smart App Control (Windows Security > App & browser control).
+  It can stop programs that are not signed.
 - Anything else: General > Open log.
 
 PRIVACY

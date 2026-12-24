@@ -3,7 +3,7 @@ using System.Drawing;
 using System.Windows.Forms;
 using Encore;
 
-// Usage: EncoreTests units|games|memory|voice|say|words|discord|discord-real|update|pause|slow|handles|stress|soak|capture [args]
+// Usage: EncoreTests units|games|memory|voice|say|words|discord|discord-real|update|pause|lost|damaged|slow|handles|stress|soak|pace|capture [args]
 // Standing in for ffmpeg on a slow PC (see "slow" below). The plan has lines like "ddagrab 14000": wait that many ms once, or every
 // time with "always" behind it, when the word is in the arguments. Then it runs the real ffmpeg.
 if (Environment.GetEnvironmentVariable("ENCORE_SLOW") is { Length: > 0 } script)
@@ -27,6 +27,7 @@ if (mode == "units")
     var d = new AudioTrack(1, 30); double at = 0; for (int i = 0; i < 2000; i++) { d.Write(at, ones); at += 0.01 * 1.0002; }
     var tail = d.Read(at - 0.02, 0.02); Check(tail.Take(700).All(v => v == 1000), "audio ring: 200 ppm clock drift corrected without gaps");
     Check(Recorder.OutputSize(1080, 2560, 1600) == (1728, 1080) && Recorder.OutputSize(1080, 1280, 720) == (1280, 720) && Recorder.OutputSize(1080, 1440, 2560) == (1080, 1920), "output size keeps aspect and never upscales");
+    Check(Ffmpeg.Refused(unchecked((int)0xC0E90002))!.Contains("Smart App Control") && Ffmpeg.Refused(unchecked((int)0xC000012F))!.Contains("damaged") && new[] { 0, 1, -1, unchecked((int)0xC0000005) }.All(x => Ffmpeg.Refused(x) == null), "tells blocked and damaged files from other faults");
     Check(ClipWriter.SafeName("CON") == "_CON" && ClipWriter.SafeName("Tom Clancy's: R6®  ") == "Tom Clancy's R6" && ClipWriter.SafeName("??") == "Desktop", "safe file names");
     var s = new Settings { ClipSeconds = 99999, Fps = 1, WakeName = "" }.Clean(); Check(s.ClipSeconds == 600 && s.Fps == 15 && s.WakeName == "Encore", "settings are clamped");
     var c = new Settings { WakeName = "Nova", Codec = Codec.HEVC, ExtraGames = { "a.exe" } }.Copy(); Check(c.WakeName == "Nova" && c.Codec == Codec.HEVC && c.ExtraGames.Count == 1, "settings round-trip");
@@ -59,6 +60,39 @@ if (mode == "units")
     var held = vb.Take(tt + 1000, tt + 1040)!; vb.Clear(); Check(Directory.GetFiles(Paths.Temp, "*.ts").Length > 0, "files of a clip that is being saved survive"); held.Dispose(); Check(Directory.GetFiles(Paths.Temp, "*.ts").Length == 0 && vb.Usage.ramBytes == 0, "disk buffer cleans up after itself");
     Check(VideoBuffer.RamLimit is >= 500_000_000 and <= 2_000_000_000, $"memory limit on this PC: {VideoBuffer.RamLimit / 1e6:F0} MB");
     Check(!Recorder.UsesDisk(new Settings(), 20_000_000) && Recorder.UsesDisk(new Settings { ClipSeconds = 600, Storage = BufferStorage.Memory }, 60_000_000) && Recorder.UsesDisk(new Settings { Storage = BufferStorage.Disk }, 1), "long, high-bitrate clips go to disk even if set to memory");
+
+    // ---- the beat that paces a recording
+    {
+        var b = new Beat(120); string l = System.Text.Encoding.ASCII.GetString(b.Line(7)); Check(l.Length == 256 && l.TrimEnd('\n') == $"15 {b.First + 7} 1/120", "beat: line for ffmpeg");
+        // A recording that keeps up: every beat is on time and nothing is left out.
+        var came = new List<double>(); long i = 0; using var stop = new CancellationTokenSource(); var fast = new Sink(_ => { came.Add(Clock.Now); b.Label((b.First + i++) / 120.0); });
+        var th = new Thread(() => b.Run(fast, stop.Token)); th.Start(); Thread.Sleep(2000); stop.Cancel(); th.Join();
+        var off = came.Select((x, n) => (x - (b.First + n) / 120.0) * 1000).Order().ToArray(); Check(came.Count is > 230 and < 245 && b.Skipped == 0 && off[0] > -0.01 && off[off.Length / 2] < 1.5, $"beat: {came.Count} in 2 s at 120 fps, late by {off[off.Length / 2]:F2} ms (median), {off[(int)(off.Length * .99)]:F2} ms (99 %)");
+        // One that can only do 40 of 60 frames a second, and hands them out 5 frames later.
+        var slow = new Beat(60); var wait = new System.Collections.Concurrent.BlockingCollection<(long n, double sent)>(8); var err = new List<double>(); using var stop2 = new CancellationTokenSource();
+        var enc = new Thread(() => { var held = new Queue<(long n, double sent)>(); foreach (var x in wait.GetConsumingEnumerable()) { Thread.Sleep(25); held.Enqueue((x.n, Clock.Now)); if (held.Count > 5) { var o = held.Dequeue(); err.Add(o.sent - slow.Label((slow.First + o.n) / 60.0)); } } }); enc.Start();
+        long j = 0; var th2 = new Thread(() => slow.Run(new Sink(_ => wait.Add((j++, Clock.Now))), stop2.Token)); th2.Start(); Thread.Sleep(6000); stop2.Cancel(); th2.Join(); wait.CompleteAdding(); enc.Join();
+        var later = err.Skip(err.Count / 3).ToArray(); Check(slow.Skipped > 60 && later.Max() < 0.45 && later.Min() > 0 && later[^1] < 0.45, $"beat: a PC that is too slow leaves out {slow.Skipped} frames, and labels stay within {later.Max() * 1000:F0} ms of real time");
+    }
+    {
+        var b2 = new VideoBuffer { KeepSeconds = 100 }; var ts2 = new Ts(); double t0 = Math.Ceiling(Clock.Now) + 20; b2.BeginSession("x", x => x < t0 + 1.5 ? x : x + 0.25); var src = new MemoryStream();
+        for (int i = 0; i < 4; i++) { var g = ts2.Gop(t0 + i, 100_000); src.Write(g); b2.Write(g, g.Length); }
+        using var sn = b2.Take(t0, t0 + 10)!; var o = new MemoryStream(); sn.CopyTo(o); byte[] A = Video(src.ToArray()), B = Video(o.ToArray());
+        double[] Times(byte[] v) => Enumerable.Range(0, v.Length / 188).Where(i => (v[i * 188 + 1] & 0x40) != 0).Select(i => { int q = i * 188 + 15; return ((long)(v[q] >> 1 & 7) << 30 | (long)v[q + 1] << 22 | (long)(v[q + 2] >> 1) << 15 | (long)v[q + 3] << 7 | (long)v[q + 4] >> 1) / 90000.0 - t0; }).ToArray();
+        int differ = Enumerable.Range(0, A.Length).Count(i => A[i] != B[i]); var tm = Times(B); Check(A.Length == B.Length && differ is > 0 and <= 10 && tm.Zip(new[] { 0, 1, 2.25, 3.25 }).All(x => Math.Abs(x.First - x.Second) < 1e-4) && Math.Abs(b2.LastPts - t0 - 3.25) < 1e-4, $"video buffer: corrected times ({string.Join(", ", tm.Select(x => x.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)))} s) and nothing else changed"); b2.Clear();
+    }
+
+    // ---- separate folders and sections per game
+    {
+        string root = Path.Combine(Paths.Temp, "lib"); if (Directory.Exists(root)) Directory.Delete(root, true); var one = new Settings { ClipFolder = root, SeparateByGame = false }; var per = new Settings { ClipFolder = root };
+        Check(per.SeparateByGame && ClipWriter.Dir(per, "Tom Clancy's: R6®") == Path.Combine(root, "Tom Clancy's R6") && ClipWriter.Dir(one, "VALORANT") == root, "a folder per game, or one folder for all");
+        void F(string p, int minutesAgo) { p = Path.Combine(root, p); Directory.CreateDirectory(Path.GetDirectoryName(p)!); File.WriteAllText(p, "x"); File.SetLastWriteTime(p, DateTime.Now.AddMinutes(-minutesAgo)); }
+        F(@"VALORANT\VALORANT 2026-12-24 19-14-54.mp4", 50); F(@"VALORANT\my ace.mp4", 40); F("VALORANT 2026-12-24 20-00-00.mp4", 5); F("Hollow Knight 2 2026-12-24 20-01-00 trim.mp4", 4); F(@"Desktop\Desktop 2026-12-24 20-02-00 (2).mp4", 3); F("2026-12-24 20-03-00.mp4", 2); F("holiday.mp4", 1);
+        var got = Library.Scan(root); var by = Library.ByGame(got); Check(string.Join(" | ", by.Select(g => $"{g.game}: {g.clips.Count}")) == "Hollow Knight 2: 1 | VALORANT: 3 | Desktop: 1 | Other: 2", "clips find their game with and without folders: " + string.Join(" | ", by.Select(g => $"{g.game}: {g.clips.Count}")));
+        string T(string n, bool under) => Library.Title(got.Single(c => c.Name == n), "today 20:00", under);
+        Check(T("VALORANT 2026-12-24 20-00-00", true) == "today 20:00" && T("VALORANT 2026-12-24 20-00-00", false) == "VALORANT" && T("my ace", true) == "my ace" && T("my ace", false) == "my ace" && T("Hollow Knight 2 2026-12-24 20-01-00 trim", true) == "today 20:00 (trim)" && T("Desktop 2026-12-24 20-02-00 (2)", false) == "Desktop (2)" && T("holiday", true) == "holiday", "names on the cards");
+        Check(Library.Own(got.Single(c => c.Name == "VALORANT 2026-12-24 19-14-54")) && got.Where(c => c.Name is "my ace" or "holiday" or "2026-12-24 20-03-00" or "VALORANT 2026-12-24 20-00-00").All(c => !Library.Own(c)), "the storage limit only ever touches clips Encore made"); Directory.Delete(root, true);
+    }
 
     // ---- settings from version 1.0.0
     string sf = Path.Combine(Paths.Data, "settings.json"); File.WriteAllText(sf, "{ \"WakeName\": \"Nova\", \"Fps\": 30, \"DiscordAppId\": \"123\", \"Favorites\": [\"a.mp4\"], \"SomethingNewer\": 5 }"); var u = Settings.Load();
@@ -109,7 +143,7 @@ else if (mode == "memory")
 {
     var me = Process.GetCurrentProcess(); long Mb() { me.Refresh(); return me.PrivateMemorySize64 / 1_000_000; }
     var says = new[] { (VoiceCommand.Clip, "clip that"), (VoiceCommand.Stop, "stop clipping"), (VoiceCommand.Start, "start clipping") };
-    Console.WriteLine($"start {Mb()} MB"); var v = new VoiceListener("Encore", says, Sensitivity.Balanced); while (!v.Ready && v.Error == "") Thread.Sleep(50); Console.WriteLine($"voice model loaded {Mb()} MB");
+    Console.WriteLine($"start {Mb()} MB"); double t0 = Clock.Now; var v = new VoiceListener("Encore", says, Sensitivity.Balanced); while (!v.Ready && v.Error == "") Thread.Sleep(10); long loaded = Mb(); Check(loaded < 650, $"voice model loaded in {Clock.Now - t0:F2} s, {loaded} MB");
     var rng = new Random(1); var b = new short[4800]; for (int k = 0; k < 2; k++) { for (int i = 0; i < 600; i++) { for (int j = 0; j < b.Length; j++) b[j] = (short)rng.Next(-6000, 6000); v.Feed(b); Thread.Sleep(9); } Console.WriteLine($"after {(k + 1) * 60}s of constant noise {Mb()} MB, managed {GC.GetTotalMemory(false) / 1_000_000} MB"); }
     v.Dispose(); Console.WriteLine($"voice disposed {Mb()} MB");
 }
@@ -201,6 +235,7 @@ else if (mode == "words")
     }
 }
 else if (mode == "update") await UpdateTests.Run(Check, args);
+else if (mode == "lost") LostTest.Run(Check, args.Length > 1 ? args[1] : "");
 else if (mode == "soak")
 {
     // Where does the memory go over time? args: minutes, then "novoice", "nocapture" to leave parts out
@@ -301,6 +336,51 @@ else if (mode == "pause")
     s = s.Copy(); s.BufferOn = true; e.Apply(s); Until(Up, 10); Thread.Sleep(5000); e.Trigger(Clock.Now); Check(Until(() => saved != "", 20), "clips again afterwards: " + Path.GetFileName(saved));
     double t1 = Clock.Now; e.Pause("asleep", true); Check(Until(Up, 80), $"when Windows never reports that it woke up, recording returns by itself after {Clock.Now - t1:F0} s");
 }
+else if (mode == "pace")
+{
+    // Does every picture say when it was really on the screen? A silent window flips between black and white, and the flips are looked up in the recording.
+    var disp = args.Length > 1 ? args[1] : ""; var s = new Settings { ClipSeconds = 8, Voice = false, MicAudio = false, PcAudio = false, Display = disp };
+    foreach (var kv in args.Skip(2).Where(x => x.Contains('='))) { var a = kv.Split('='); var pr = typeof(Settings).GetProperty(a[0])!; pr.SetValue(s, pr.PropertyType.IsEnum ? Enum.Parse(pr.PropertyType, a[1]) : Convert.ChangeType(a[1], pr.PropertyType)); }
+    var target = Displays.Pick(disp, IntPtr.Zero)!; var flips = new List<double>();
+    var ui = new Thread(() =>
+    {
+        var f = new Form { FormBorderStyle = FormBorderStyle.None, StartPosition = FormStartPosition.Manual, Bounds = new Rectangle(target.X + 60, target.Y + 60, 240, 160), TopMost = true, ShowInTaskbar = false, BackColor = Color.Black };
+        f.Shown += (_, _) => new Thread(() =>
+        {
+            var rng = new Random(5); bool white = false;
+            while (true) { Thread.Sleep(rng.Next(80, 200)); white = !white; f.Invoke(() => { f.TopMost = false; f.TopMost = true; f.BackColor = white ? Color.White : Color.Black; f.Refresh(); }); lock (flips) flips.Add(Clock.Now); }
+        }) { IsBackground = true, Priority = ThreadPriority.Highest }.Start();
+        Application.Run(f);
+    }) { IsBackground = true }; ui.SetApartmentState(ApartmentState.STA); ui.Start();
+    using var e = new Engine(s); e.Start(); double w0 = Clock.Now; while (!e.Buffering && Clock.Now - w0 < 20) Thread.Sleep(20);
+    Thread.Sleep(7000); double end = Clock.Now, start = end - 5; long f0 = e.Recorder.Buffer.Frames; Thread.Sleep(1500); double real = (e.Recorder.Buffer.Frames - f0) / 1.5;
+    string ts = Path.Combine(Paths.Temp, "pace.ts"), raw = Path.Combine(Paths.Temp, "pace.raw"), crc = Path.Combine(Paths.Temp, "pace.txt");
+    using (var sn = e.Recorder.Buffer.Take(start, end)!) using (var o = File.Create(ts)) sn.CopyTo(o);
+    double k = e.Recorder.Size.w / (double)target.W; int P(double v) => (int)(v * k) / 2 * 2;
+    var (rc, log) = await Ffmpeg.Run(new[] { "-loglevel", "error", "-copyts", "-i", ts, "-map", "0:v", "-fps_mode", "passthrough", "-vf", $"crop={P(120)}:{P(80)}:{P(120)}:{P(100)},scale=1:1:flags=area,format=gray", "-f", "rawvideo", "-y", raw, "-map", "0:v", "-c", "copy", "-f", "framecrc", "-y", crc });
+    var lum = File.ReadAllBytes(raw); var at = File.ReadAllLines(crc).Where(l => l.StartsWith("0,")).Select(l => long.Parse(l.Split(',')[2]) / 90000.0).ToArray(); int m = Math.Min(lum.Length, at.Length);
+    var seen = Enumerable.Range(1, Math.Max(0, m - 1)).Where(i => lum[i] > 128 != lum[i - 1] > 128).Select(i => at[i]).ToArray(); double[] shown; lock (flips) shown = flips.Where(x => x > at[0] + 0.1 && x < at[m - 1] - 0.3).ToArray();
+    var late = shown.Select(x => seen.Length == 0 ? 9999 : (seen.MinBy(y => Math.Abs(y - x)) - x) * 1000).Order().ToArray(); double Q(double q) => late[(int)((late.Length - 1) * q)]; var gaps = at.Take(m).Skip(1).Zip(at, (b, a) => (b - a) * s.Fps).ToArray();
+    Console.WriteLine($"{e.Recorder.Encoder} {s.Fps} fps on {target.Gpu}: {real:F1} frames/s, {gaps.Count(g => g > 1.5)} gaps (longest {gaps.Max() / s.Fps * 1000:F0} ms), {shown.Length} flips, {seen.Length} seen; label minus real time: median {Q(0.5):F1} ms, 5-95 % {Q(0.05):F1} to {Q(0.95):F1}, min {late[0]:F1}, max {late[^1]:F1}");
+    if (args.Contains("check")) Check(Q(0.05) > -5 && Q(0.95) < 1000.0 / s.Fps + 30 && real > s.Fps * 0.97, "pictures carry the right time"); foreach (var x in new[] { ts, raw, crc }) File.Delete(x);
+}
+else if (mode == "damaged")
+{
+    // A file of ffmpeg is damaged, then missing. Windows must not show an error box, which would also keep ffmpeg waiting. Encore has to say what is wrong, and carry on once the file is back.
+    string file = Path.Combine(Path.GetDirectoryName(Paths.Ffmpeg)!, "swscale-9.dll"), good = file + ".good"; File.Move(file, good, true); bool Until(Func<bool> f, double secs) { double t = Clock.Now; while (!f() && Clock.Now - t < secs) Thread.Sleep(20); return f(); }
+    try
+    {
+        foreach (var what in new[] { "damaged", "missing" })
+        {
+            typeof(Recorder).GetField("warm", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.SetValue(null, false);
+            if (what == "damaged") { var junk = new byte[300_000]; Random.Shared.NextBytes(junk); File.WriteAllBytes(file, junk); } else File.Delete(file);
+            using var e = new Engine(new Settings { Voice = false, MicAudio = false, PcAudio = false }); double t0 = Clock.Now; e.Start();
+            Check(Until(() => e.Recorder.Error.Contains("missing or damaged"), 8), $"a {what} file: after {Clock.Now - t0:F1} s it says: {e.Recorder.Error}");
+            if (what == "missing") { File.Move(good, file); t0 = Clock.Now; Check(Until(() => e.Buffering, 30), $"the file is back: records after {Clock.Now - t0:F1} s"); }
+        }
+    }
+    finally { if (File.Exists(good)) { File.Delete(file); File.Move(good, file); } }
+}
 else if (mode == "capture")
 {
     // Shows a window that flashes white and beeps at the same instant, clips it, and leaves the clip for A/V sync analysis.
@@ -312,7 +392,7 @@ else if (mode == "capture")
     {
         var f = new Form { FormBorderStyle = FormBorderStyle.None, StartPosition = FormStartPosition.Manual, Bounds = new Rectangle(target.X + 60, target.Y + 60, 420, 300), TopMost = true, ShowInTaskbar = false, BackColor = Color.Black };
         f.Controls.Add(new Panel { BackColor = Color.FromArgb(200, 40, 60), Bounds = new Rectangle(0, 200, 140, 100) }); f.Controls.Add(new Panel { BackColor = Color.FromArgb(40, 180, 90), Bounds = new Rectangle(140, 200, 140, 100) }); f.Controls.Add(new Panel { BackColor = Color.FromArgb(50, 90, 220), Bounds = new Rectangle(280, 200, 140, 100) });
-        var beep = new short[48000 / 10 * 2]; for (int i = 0; i < beep.Length / 2; i++) beep[i * 2] = beep[i * 2 + 1] = (short)(Math.Sin(i * 2 * Math.PI * 1000 / 48000) * 9000);
+        var beep = new short[48000 / 10 * 2]; for (int i = 0; i < beep.Length / 2; i++) beep[i * 2] = beep[i * 2 + 1] = (short)(Math.Sin(i * 2 * Math.PI * 1000 / 48000) * 4000);
         f.Shown += (_, _) => new Thread(() =>
         {
             using var en = new NAudio.CoreAudioApi.MMDeviceEnumerator(); var dev = en.GetDefaultAudioEndpoint(NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.Role.Console);
@@ -343,6 +423,12 @@ else if (mode == "capture")
     Check(done.Task.IsCompletedSuccessfully && done.Task.Result != "", "clip saved");
     double made = await Library.Duration(done.Task.Result), want = secs + s.ExtraSeconds; Check(made >= want - 0.1 && made < want + 1.2, $"clip length {made:F2} s (asked for {want})");
     Console.WriteLine("      on disk: " + Directory.GetFiles(Paths.Temp, "*.ts").Length + " chunks");
+    if (!s.SeparateByGame)
+    {
+        // One folder for everything. A clip must still know its game after someone renames it, and so must a trimmed one.
+        Clip Get(string p) => Library.Scan(s.Folder).Single(x => x.Path == p); string src = done.Task.Result, ace = Path.Combine(s.Folder, "my ace.mp4"); File.Copy(src, ace, true); var cut = Get(await Library.Trim(src, 0.5, 2)); string cutAce = Path.Combine(s.Folder, "short.mp4"); File.Move(cut.Path, cutAce, true);
+        Check(Path.GetDirectoryName(src) == s.Folder.TrimEnd('\\') && Get(src).Game == Get(ace).Game && Get(cutAce).Game == Get(src).Game && Get(src).Game != "Other", $"one folder: clip, renamed clip and trimmed clip all belong to \"{Get(src).Game}\""); Check(Library.Own(Get(src)) && !Library.Own(Get(ace)), "the storage limit knows the clip, and leaves a renamed one alone");
+    }
     if (args.Contains("export"))
     {
         var src = done.Task.Result; double full = await Library.Duration(src); var tr = await Library.Trim(src, 1.25, 3.75); double td = await Library.Duration(tr);
@@ -363,6 +449,15 @@ else if (mode == "capture")
     }
 }
 Console.WriteLine(bad == 0 ? "ALL OK" : $"{bad} FAILED"); return bad;
+
+/// Calls `on` for everything written to it.
+sealed class Sink(Action<byte[]> on) : Stream
+{
+    public override void Write(byte[] b, int o, int n) => on(b.AsSpan(o, n).ToArray());
+    public override void Write(ReadOnlySpan<byte> b) => on(b.ToArray());
+    public override void Flush() { } public override bool CanWrite => true; public override bool CanRead => false; public override bool CanSeek => false; public override long Length => 0; public override long Position { get; set; }
+    public override int Read(byte[] b, int o, int n) => 0; public override long Seek(long o, SeekOrigin s) => 0; public override void SetLength(long v) { }
+}
 
 /// Makes small but valid MPEG-TS pieces.
 sealed class Ts

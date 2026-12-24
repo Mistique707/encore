@@ -11,7 +11,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AssemblyName>Encore</AssemblyName>
     <RootNamespace>Encore</RootNamespace>
-    <Version>1.1.1</Version>
+    <Version>1.2.0</Version>
     <Product>Encore</Product>
     <AssemblyTitle>Encore</AssemblyTitle>
     <ApplicationIcon>..\assets\encore.ico</ApplicationIcon>

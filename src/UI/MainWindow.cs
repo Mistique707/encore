@@ -18,7 +18,8 @@ sealed class MainWindow : Window
     readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(200) };
     readonly RadioButton clipsNav, generalNav; Func<UIElement> current; internal Action? OnTick;
     readonly CheckBox power; readonly Button update;
-    string search = "", gameFilter = ""; int shown = 48; bool favOnly; int loadId;
+    string search = "", gameFilter = ""; bool favOnly; int loadId;
+    readonly Dictionary<string, int> opened = new(); ScrollViewer? clipsView; double scrollTo, returnTo; // how many clips "Show more" brought up per section, and where to return to
 
     public MainWindow()
     {
@@ -67,7 +68,7 @@ sealed class MainWindow : Window
 
     internal void ShowUpdateButton() { var u = app.Updates.Found; update.Visibility = u == null ? Visibility.Collapsed : Visibility.Visible; if (u != null) ((TextBlock)((StackPanel)update.Content).Children[1]).Text = $"Update to {u.Version}"; }
     internal void ShowUpdate() { if (generalNav.IsChecked == true) RefreshPage(); else generalNav.IsChecked = true; }
-    void Reload() { if (current == ClipsPage && page.Content is not PlayerPage) Go(ClipsPage); }
+    void Reload() { if (current == ClipsPage && page.Content is not PlayerPage) { scrollTo = clipsView?.VerticalOffset ?? 0; Go(ClipsPage); } }
 
     void Status()
     {
@@ -110,19 +111,36 @@ sealed class MainWindow : Window
         var clip = Ux.Btn("Clip now", () => E.Trigger(Clock.Now), "Primary", "\uE7C8").M(8, 0, 0, 0);
         foreach (var x in new UIElement[] { find, games, fav, clip }) tools.Children.Add(x);
 
-        var wrap = new WrapPanel { Margin = new Thickness(20, 0, 12, 20) }; var more = Ux.Btn("Show more", () => { }).M(28, 0, 0, 28); more.HorizontalAlignment = HorizontalAlignment.Left; more.Visibility = Visibility.Collapsed;
+        var sections = new StackPanel { Margin = new Thickness(20, 0, 12, 20) };
         var empty = new StackPanel { Margin = new Thickness(28, 60, 28, 0), MaxWidth = 460, HorizontalAlignment = HorizontalAlignment.Left, Visibility = Visibility.Collapsed };
         var body = new DockPanel(); DockPanel.SetDock(head, Dock.Top); body.Children.Add(head);
         if (app.JustUpdated) { var news = News(body); DockPanel.SetDock(news, Dock.Top); body.Children.Add(news); }
-        body.Children.Add(new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = new StackPanel { Children = { wrap, more, empty } } });
+        var view = clipsView = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = new StackPanel { Children = { sections, empty } } }; body.Children.Add(view);
 
         List<Clip> all = new(); int id = ++loadId;
+        void Section(string game, List<Clip> clips, int first)
+        {
+            if (game != "")
+            {
+                var title = Ux.Text(game, "H2").M(8, sections.Children.Count == 0 ? 0 : 26, 8, 4);
+                title.Inlines.Add(new System.Windows.Documents.Run(clips.Count == 1 ? "    1 clip" : $"    {clips.Count} clips") { FontFamily = Ux.Res<FontFamily>("Body"), FontSize = 13, FontWeight = FontWeights.Normal, Foreground = Ux.Brush("Muted") });
+                sections.Children.Add(title);
+            }
+            var wrap = new WrapPanel(); sections.Children.Add(wrap); Button more = null!;
+            void Add(int n)
+            {
+                foreach (var c in clips.Skip(wrap.Children.Count).Take(n)) wrap.Children.Add(Card(c, game != ""));
+                int left = clips.Count - wrap.Children.Count; more.Visibility = left > 0 ? Visibility.Visible : Visibility.Collapsed; more.Content = $"Show {Math.Min(left, 48)} more";
+            }
+            more = Ux.Btn(game == "" ? "Show more" : $"Show more of {game}", () => { Add(48); opened[game] = wrap.Children.Count; }); more.Margin = new Thickness(8, 4, 0, 8); more.HorizontalAlignment = HorizontalAlignment.Left; sections.Children.Add(more);
+            Add(Math.Max(first, opened.GetValueOrDefault(game)));
+        }
         void Fill()
         {
-            wrap.Children.Clear();
-            var list = all.Where(c => (gameFilter == "" || c.Game == gameFilter) && (!favOnly || IsFav(c)) && (search == "" || c.Name.Contains(search, StringComparison.OrdinalIgnoreCase))).ToList();
-            foreach (var c in list.Take(shown)) wrap.Children.Add(Card(c));
-            more.Visibility = list.Count > shown ? Visibility.Visible : Visibility.Collapsed;
+            sections.Children.Clear();
+            var list = all.Where(c => (gameFilter == "" || c.Game.Equals(gameFilter, StringComparison.OrdinalIgnoreCase)) && (!favOnly || IsFav(c)) && (search == "" || c.Name.Contains(search, StringComparison.OrdinalIgnoreCase) || c.Game.Contains(search, StringComparison.OrdinalIgnoreCase))).ToList();
+            if (!S.SeparateByGame) Section("", list, 48);
+            else { var by = Library.ByGame(list); foreach (var (game, clips) in by) Section(game, clips, by.Count == 1 ? 48 : Math.Clamp(48 / by.Count, 4, 12)); }
             empty.Children.Clear(); empty.Visibility = list.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
             if (list.Count > 0) return;
             if (all.Count > 0) { empty.Children.Add(Ux.Text("No clips match", "H2")); empty.Children.Add(Ux.Text("Try another search or game.", "Sub")); return; }
@@ -130,7 +148,6 @@ sealed class MainWindow : Window
             var keys = app.Key("clip") == "" ? "" : $" or press {app.Key("clip")}";
             empty.Children.Add(Ux.Text(S.Voice ? $"Play something, then say \"Hey {S.WakeName}, {S.Command}\"{keys}. Encore saves the {Len(S.ClipSeconds)} that just happened." : $"Play something, then {(keys == "" ? "use Clip now" : keys[4..])}. Encore saves the {Len(S.ClipSeconds)} that just happened.", "Sub"));
         }
-        ((Button)more).Click += (_, _) => { shown += 48; Fill(); };
         var wait = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) }; wait.Tick += (_, _) => { wait.Stop(); Fill(); };
         find.TextChanged += (_, _) => { search = find.Text; wait.Stop(); wait.Start(); };
 
@@ -139,11 +156,12 @@ sealed class MainWindow : Window
         {
             var folder = S.Folder; all = await Task.Run(() => { try { return Library.Scan(folder); } catch (Exception e) { Log.Write("scan: " + e.Message); return new(); } });
             if (id != loadId) return;
-            var names = all.Select(c => c.Game).Distinct().OrderBy(x => x).ToList(); if (!names.Contains(gameFilter)) gameFilter = "";
+            var names = all.Select(c => c.Game).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(x => x).ToList(); if (!names.Contains(gameFilter)) gameFilter = "";
             games.Items.Add(new ComboBoxItem { Content = "All games", Tag = "" }); foreach (var n in names) games.Items.Add(new ComboBoxItem { Content = n, Tag = n });
             games.SelectedIndex = gameFilter == "" ? 0 : names.IndexOf(gameFilter) + 1;
             games.SelectionChanged += (_, _) => { gameFilter = (string)((ComboBoxItem)games.SelectedItem).Tag; Fill(); };
-            Fill(); _ = Task.Run(() => Library.PruneCache(all));
+            Fill(); if (scrollTo > 0) { view.UpdateLayout(); view.ScrollToVerticalOffset(scrollTo); scrollTo = 0; }
+            _ = Task.Run(() => Library.PruneCache(all));
         }
         return body;
     }
@@ -165,14 +183,15 @@ sealed class MainWindow : Window
     internal bool IsFav(Clip c) => S.Favorites.Contains(c.Path, StringComparer.OrdinalIgnoreCase);
     static readonly SemaphoreSlim enrich = new(2);
 
-    UIElement Card(Clip c)
+    UIElement Card(Clip c, bool underItsGame)
     {
         var img = new Image { Stretch = Stretch.UniformToFill }; var len = new TextBlock { FontSize = 12, FontWeight = FontWeights.SemiBold };
         var chip = new Border { Background = new SolidColorBrush(Color.FromArgb(210, 12, 13, 15)), CornerRadius = new CornerRadius(4), Padding = new Thickness(6, 2, 6, 3), HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(8), Child = len, Visibility = Visibility.Collapsed };
+        string when = Ux.Ago(c.Date), title = Library.Title(c, when, underItsGame);
         var pic = new Grid { Height = 146, Background = Ux.Brush("Panel2"), Children = { img, chip } };
         if (IsFav(c)) { var st = Ux.Icon("\uE735", 15); st.Foreground = Ux.Brush("Accent"); st.HorizontalAlignment = HorizontalAlignment.Left; st.VerticalAlignment = VerticalAlignment.Top; pic.Children.Add(st.M(9, 8, 0, 0)); }
         var b = new Button { Style = Ux.Res<Style>("Card"), Width = 260, Margin = new Thickness(8), ToolTip = c.Name, Content = new StackPanel { Children = { pic,
-            new StackPanel { Margin = new Thickness(12, 10, 12, 12), Children = { new TextBlock { Text = c.Name.StartsWith(c.Game + " ") ? c.Game : c.Name, FontWeight = FontWeights.SemiBold }, Ux.Text($"{Ux.Ago(c.Date)}   {Ux.Size(c.Size)}", "Sub").M(0, 3, 0, 0) } } } } };
+            new StackPanel { Margin = new Thickness(12, 10, 12, 12), Children = { new TextBlock { Text = title, FontWeight = FontWeights.SemiBold }, Ux.Text(title.StartsWith(when) ? Ux.Size(c.Size) : $"{when}   {Ux.Size(c.Size)}", "Sub").M(0, 3, 0, 0) } } } } };
         AutomationProperties.SetName(b, $"{c.Name}, open clip"); b.Click += (_, _) => Open(c);
         int id = loadId;
         b.Loaded += async (_, _) =>
@@ -187,6 +206,6 @@ sealed class MainWindow : Window
         return b;
     }
 
-    internal void Open(Clip c) { Leave(); loadId++; page.Content = new PlayerPage(this, c); }
-    internal void Back() => Go(ClipsPage);
+    internal void Open(Clip c) { returnTo = clipsView?.VerticalOffset ?? 0; Leave(); loadId++; page.Content = new PlayerPage(this, c); }
+    internal void Back() { scrollTo = returnTo; Go(ClipsPage); }
 }

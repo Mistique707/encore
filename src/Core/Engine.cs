@@ -62,7 +62,7 @@ sealed class Engine : IDisposable
     public string Health()
     {
         using var p = System.Diagnostics.Process.GetCurrentProcess();
-        return $"{p.PrivateMemorySize64 >> 20} MB ({GC.GetTotalMemory(false) >> 20} managed), {p.HandleCount} handles, {p.Threads.Count} threads, buffer {Recorder.Buffer.Usage.ramBytes >> 20} MB, capture {Recorder.CaptureMb} MB, {Recorder.Restarts} capture restarts";
+        return $"{p.PrivateMemorySize64 >> 20} MB ({GC.GetTotalMemory(false) >> 20} managed), {p.HandleCount} handles, {p.Threads.Count} threads, buffer {Recorder.Buffer.Usage.ramBytes >> 20} MB, capture {Recorder.CaptureMb} MB, {Recorder.Restarts} capture restarts, {Recorder.Pace}";
     }
 
     /// Stops capture and microphone while the PC is locked or asleep: there is nothing to record, and drivers get to rest.
@@ -188,11 +188,14 @@ static class ClipWriter
         return path;
     }
 
+    /// The folder for a new clip. Clips that exist already are never moved.
+    public static string Dir(Settings s, string game) => s.SeparateByGame ? Path.Combine(s.Folder, SafeName(game)) : s.Folder;
+
     static string Vol(int percent) => (percent / 100.0).ToString("0.##", CultureInfo.InvariantCulture);
 
     public static async Task<string> Write(Settings s, Snapshot snap, double dur, string? pcWav, string? micWav, string game)
     {
-        string g = SafeName(game), dir = Path.Combine(s.Folder, g); Directory.CreateDirectory(dir);
+        string g = SafeName(game), dir = Dir(s, game); Directory.CreateDirectory(dir);
         var drive = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(dir))!);
         if (drive.IsReady && drive.AvailableFreeSpace < 1_000_000_000) throw new IOException("less than 1 GB free on " + drive.Name);
         string final = Unique(Path.Combine(dir, $"{g} {DateTime.Now:yyyy-MM-dd HH-mm-ss}.mp4")), part = final + ".part";
@@ -215,7 +218,7 @@ static class ClipWriter
             if (split) a.AddRange(new[] { "-map", "[pc]", "-map", "[mic]", "-metadata:s:a:0", "title=Mix", "-metadata:s:a:1", "title=PC audio", "-metadata:s:a:2", "title=Microphone" });
             a.AddRange(new[] { "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-t", dur.ToString("F3", CultureInfo.InvariantCulture), "-video_track_timescale", "90000" });
             if (snap.Signature.StartsWith("hevc")) a.AddRange(new[] { "-tag:v", "hvc1" });
-            a.AddRange(new[] { "-metadata", "title=" + game, "-movflags", "+faststart", "-f", "mp4", "-y", part });
+            a.AddRange(new[] { "-metadata", "title=" + game, "-metadata", "comment=Encore", "-movflags", "+faststart", "-f", "mp4", "-y", part });
             var (code, err) = await Ffmpeg.Run(a, snap.CopyTo);
             if (code != 0 || !File.Exists(part) || new FileInfo(part).Length < 1000) throw new IOException("video writer error. " + err.Trim());
             File.Move(part, final);

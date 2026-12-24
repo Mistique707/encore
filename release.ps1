@@ -10,7 +10,7 @@ if (git @git ls-remote --tags origin "v$v") { throw "Version $v is already relea
 
 $notes = (Get-Content src\whatsnew.txt -Encoding UTF8 | Where-Object { $_.Trim() } | ForEach-Object { "- $_" }) -join "`n"
 $notes += "`n`n**Have 1.1.0 or newer?** Encore offers this update by itself: click **Update** in its window.`n`n" +
-  "**New here, or still on 1.0.0?** Download ``Encore-portable.zip``. If Encore is running, quit it from the tray first. Right-click the zip, choose **Extract All**, and run ``Encore.exe``. " +
+  "**New here, or still on 1.0.0?** Download ``Encore-portable.zip``. If Encore is running, quit it from the tray first. Right-click the zip, choose **Extract All**, and run ``Encore.exe``. Any folder of yours will do, such as Documents. In Program Files, Encore cannot update itself. " +
   "To keep your settings from 1.0.0, copy the ``data`` folder from the old Encore folder into the new one.`n`n" +
   "Windows may show `"Windows protected your PC`", because the app is not signed. Click **More info**, then **Run anyway**."
 [IO.File]::WriteAllText("$PSScriptRoot\dist\notes.md", $notes)

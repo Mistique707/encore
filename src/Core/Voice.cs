@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using Vosk;
 namespace Encore;
@@ -43,9 +44,15 @@ sealed class VoiceListener : IDisposable
         {
             // Relative path: the native library cannot open paths with non-English characters.
             // The maths library otherwise reserves tens of MB for every CPU thread (over 1 GB on a 32-thread PC).
-            if (model == null) { Environment.SetEnvironmentVariable("OPENBLAS_NUM_THREADS", "1"); Vosk.Vosk.SetLogLevel(-1); Directory.SetCurrentDirectory(Paths.Root); if (!File.Exists("voice/am/final.mdl")) throw new FileNotFoundException("The voice folder is missing. Extract the whole zip again."); model = new Model("voice"); }
+            if (model == null) { Environment.SetEnvironmentVariable("OPENBLAS_NUM_THREADS", "1"); Vosk.Vosk.SetLogLevel(-1); Directory.SetCurrentDirectory(Paths.Root); if (!File.Exists("voice/am/final.mdl")) throw new FileNotFoundException("The voice folder is missing. Extract the whole zip again."); LoadWithOneThread(); model = new Model("voice"); }
             users++; return model;
         }
+    }
+    /// The speech library loads its model with 8 threads, and the maths library reserves 128 MB, for good, for each of them that happens to calculate
+    /// at the same time as another. By chance, that was 550 MB to over 1 GB in all. With one thread it is always 280 MB, and loading takes no longer.
+    static void LoadWithOneThread()
+    {
+        if (NativeLibrary.TryLoad("libvosk", typeof(Model).Assembly, null, out var lib) && NativeLibrary.TryGetExport(lib, "_ZN5kaldi13g_num_threadsE", out var n) && Marshal.ReadInt32(n) == 8) Marshal.WriteInt32(n, 1);
     }
     static void ReleaseModel() { lock (ModelLock) if (--users == 0) { model!.Dispose(); model = null; } }
 

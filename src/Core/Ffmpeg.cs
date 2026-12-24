@@ -10,6 +10,9 @@ static class Ffmpeg
     [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr j, IntPtr p);
     [DllImport("kernel32.dll")] static extern bool SetProcessInformation(IntPtr p, int c, int[] i, int l);
     [DllImport("gdi32.dll")] static extern int D3DKMTSetProcessSchedulingPriorityClass(IntPtr p, int cls);
+    [DllImport("kernel32.dll")] static extern uint SetErrorMode(uint mode);
+    // Children inherit this: if ffmpeg cannot start, Encore says so, instead of Windows showing an error box over the game.
+    static Ffmpeg() => SetErrorMode(SetErrorMode(1) | 1);
     // Capture normally needs about 300 MB. If a graphics driver leaks, it gets restarted instead of eating the PC's memory.
     static readonly IntPtr capture = MakeJob(2L << 30), work = MakeJob(6L << 30);
 
@@ -34,9 +37,10 @@ static class Ffmpeg
             RedirectStandardInput = stdin, RedirectStandardOutput = stdout,
             StandardErrorEncoding = System.Text.Encoding.UTF8, WorkingDirectory = Paths.Root
         };
-        si.Environment["FREI0R_PATH"] = Path.Combine(Paths.Root, "engine").Replace('\\', '/');
         foreach (var a in args) si.ArgumentList.Add(a);
-        var p = Process.Start(si)!;
+        Process p;
+        try { p = Process.Start(si)!; }
+        catch (System.ComponentModel.Win32Exception e) { Log.Write("ffmpeg does not start: " + e.Message); throw new IOException(e.NativeErrorCode is (>= 4550 and <= 4559) or (>= 4580 and <= 4583) or 1260 or 577 ? Blocked : e.NativeErrorCode is 2 or 3 or 193 ? Broken : "ffmpeg does not start. " + e.Message, e); }
         try
         {
             AssignProcessToJobObject(realtime ? capture : work, p.Handle);
@@ -51,6 +55,15 @@ static class Ffmpeg
         catch { } // it may already have exited
         return p;
     }
+
+    const string Blocked = "Windows blocks a part of Encore (Smart App Control)", Broken = "A file in Encore's engine folder is missing or damaged. Download Encore again.";
+    /// Says why Windows did not let ffmpeg run, if that is what the exit code means.
+    public static string? Refused(int code) => (uint)code switch
+    {
+        >= 0xC0E90001 and <= 0xC0E9FFFF or 0xC0000428 => Blocked,
+        0xC0000135 or 0xC0000138 or 0xC0000139 or 0xC000007B or (>= 0xC000012F and <= 0xC0000131) or 0xC0000221 or 0xC0000022 => Broken, // not there, wrong version, not a program, bad checksum, no access
+        _ => null
+    };
 
     /// Runs a one-off job at low priority and returns its exit code and stderr.
     public static async Task<(int code, string err)> Run(IEnumerable<string> args, Action<Stream>? feed = null, CancellationToken ct = default)

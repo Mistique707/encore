@@ -8,8 +8,6 @@ static class Clock
     public static double Now => (Stopwatch.GetTimestamp() - T0) / (double)Stopwatch.Frequency;
     /// WASAPI reports QPC time in 100 ns units.
     public static double FromQpc100ns(long q) => q / 1e7 - T0 / (double)Stopwatch.Frequency;
-    /// Wall-clock microseconds that correspond to Now == 0. ffmpeg's RTCTIME minus this is our timeline.
-    public static long EpochUs() => (DateTime.UtcNow.Ticks - DateTime.UnixEpoch.Ticks) / 10 - (long)(Now * 1e6);
 }
 
 static class Paths
@@ -32,14 +30,21 @@ static class Paths
     /// Portable: everything lives next to the exe, unless that folder is read-only.
     static string PickData()
     {
+        string own = Path.Combine(Root, "data"), user = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Encore");
         try
         {
-            var d = Make(Path.Combine(Root, "data"));
-            var probe = Path.Combine(d, ".write");
+            var probe = Path.Combine(Make(own), ".write" + Environment.ProcessId); // two copies may start at the same moment
             File.WriteAllText(probe, ""); File.Delete(probe);
-            return d;
+            return Adopt(user, own);
         }
-        catch { return Make(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Encore")); }
+        catch { return Adopt(own, Make(user)); }
+    }
+
+    /// Encore was moved, say from Program Files to Documents: the settings come along.
+    static string Adopt(string from, string to)
+    {
+        try { string a = Path.Combine(from, "settings.json"), b = Path.Combine(to, "settings.json"); if (File.Exists(a) && !File.Exists(b)) File.Copy(a, b); } catch { }
+        return to;
     }
 }
 

@@ -22,7 +22,10 @@ sealed class Recorder
     public long CaptureMb { get { try { var p = proc; if (p == null) return 0; p.Refresh(); return p.PrivateMemorySize64 >> 20; } catch { return 0; } } }
     public event Action? Changed;
 
-    Thread? thread; volatile Process? proc; Settings s = new(); IntPtr monitor;
+    /// How evenly pictures are taken, for the log.
+    public string Pace => beat?.Report() ?? "no beat";
+
+    Thread? thread; volatile Process? proc; volatile Beat? beat; Settings s = new(); IntPtr monitor;
     CancellationTokenSource run = new(); // every run has its own, so one that is slow to end can never carry on beside the next
     readonly ManualResetEventSlim wake = new();
     string goodKey = "", goodName = ""; static bool warm;
@@ -185,22 +188,24 @@ sealed class Recorder
                     if (Pause(++faults <= 3 ? 500 : Math.Min(15_000, 500 << Math.Min(faults - 3, 5)), stop)) faults = 0;
                 }
             }
-            catch (Exception e) { if (stop.IsCancellationRequested) return; Log.Write("recorder: " + e); Show(RecState.Error, e.Message, stop); Pause(5000, stop); }
+            catch (Exception e)
+            {
+                if (stop.IsCancellationRequested) return; Log.Write("recorder: " + (e is IOException ? e.Message : e));
+                Show(RecState.Error, e.Message, stop); if (Pause(Math.Min(60_000, 5000 << Math.Min(rounds++, 4)), stop)) rounds = 0;
+            }
         }
     }
 
     (long frames, string log, double ran, bool captureFault, bool stalled) RunOnce(DisplayInfo d, Candidate c, int w, int h, int rate, double patience, CancellationToken stop)
     {
-        string epoch = Clock.EpochUs().ToString(CultureInfo.InvariantCulture);
-        // 1. Stamp frames with our own clock so audio lines up exactly, whatever the start-up delay was. The offset is a
-        //    whole number of frames so that 2. the fps filter gets samples centred on its grid and outputs steady timing.
-        // 3. Tag the colours the GPU really produced. 4. Load the 1 ms timer plugin (see native/encore_timer.c).
+        // Tag the colours the GPU really produced.
         string tags = c.Filter.StartsWith("scale_d3d11") ? GpuColor(d, stop) : "range=tv:colorspace=bt709";
         if (stop.IsCancellationRequested) return default;
-        string filter = $"ddagrab=output_idx={d.Output}:framerate={s.Fps}:draw_mouse={(s.ShowCursor ? 1 : 0)}," +
-            $"setpts='if(eq(N,0),st(0,round((RTCTIME-{epoch})/1000000*{s.Fps})/{s.Fps}/TB),0)*0+PTS+ld(0)',fps={s.Fps}," +
-            $"{c.Filter},setparams={tags}:color_primaries=bt709:color_trc=bt709[v];" +
-            "frei0r_src=size=16x16:framerate=1:filter_name=encore_timer:filter_params=0,trim=end_frame=1,nullsink";
+        // ddagrab numbers its pictures, and fsync lets one through whenever a beat arrives (see Beat). At "1000 fps" ddagrab is always late, so
+        // it never sleeps and grabs the moment it is asked. The fps filter only tells the encoder the frame rate.
+        var beat = this.beat = new Beat(s.Fps);
+        string filter = $"ddagrab=output_idx={d.Output}:framerate=1000:draw_mouse={(s.ShowCursor ? 1 : 0)},setpts=N,fsync=file=pipe\\\\:0,fps={s.Fps}," +
+            $"{c.Filter},setparams={tags}:color_primaries=bt709:color_trc=bt709[v]";
         var args = new List<string> { "-hide_banner", "-nostats", "-nostdin", "-loglevel", "warning",
             "-init_hw_device", $"d3d11va=dx:{d.Adapter}", "-filter_hw_device", "dx", "-filter_complex", filter, "-map", "[v]",
             "-fps_mode", "passthrough", "-enc_time_base", "1:90000", "-c:v", c.Encoder };
@@ -209,7 +214,7 @@ sealed class Recorder
 
         double t0 = Clock.Now, last = t0 + patience - 5; long f0 = Buffer.Frames; bool fault = false, stalled = false;
         var err = new Queue<string>();
-        using var p = Ffmpeg.Start(args, false, true, true);
+        using var p = Ffmpeg.Start(args, true, true, true);
         proc = p; if (stop.IsCancellationRequested) Kill(p);
         p.ErrorDataReceived += (_, e) =>
         {
@@ -221,7 +226,8 @@ sealed class Recorder
             }
         };
         p.BeginErrorReadLine();
-        Buffer.BeginSession($"{c.Encoder} {w}x{h} {s.Fps} {rate}");
+        Buffer.BeginSession($"{c.Encoder} {w}x{h} {s.Fps} {rate}", beat.Label);
+        var pacer = new Thread(() => beat.Run(p.StandardInput.BaseStream, stop)) { IsBackground = true, Name = "beat" }; pacer.Start();
         using var dog = new Timer(_ => { if (Clock.Now - Volatile.Read(ref last) > 5) { stalled = true; Log.Write("capture stalled, restarting"); Kill(p); } }, null, 1000, 1000);
         var buf = new byte[188 * 512]; var so = p.StandardOutput.BaseStream; int n; bool announced = false;
         try
@@ -237,7 +243,10 @@ sealed class Recorder
             }
         }
         catch (IOException) { }
-        Kill(p); p.WaitForExit(3000); if (proc == p) proc = null;
+        Kill(p); bool gone = p.WaitForExit(3000); if (proc == p) proc = null; if (this.beat == beat) this.beat = null;
+        pacer.Join(1000); try { p.StandardInput.Close(); } catch (IOException) { }
+        if (beat.Skipped > s.Fps) Log.Write($"left out {beat.Skipped} frames to keep up");
+        if (gone && Buffer.Frames == f0 && Ffmpeg.Refused(p.ExitCode) is { } why) throw new IOException(why);
         lock (err) return (Buffer.Frames - f0, string.Join(" / ", err), Clock.Now - t0, fault, stalled);
     }
 }

@@ -134,6 +134,6 @@ static class Ux
     public static string Ago(DateTime d)
     {
         var t = DateTime.Now - d;
-        return t.TotalMinutes < 1 ? "just now" : t.TotalMinutes < 60 ? $"{(int)t.TotalMinutes} min ago" : d.Date == DateTime.Today ? $"today {d:t}" : d.Date == DateTime.Today.AddDays(-1) ? $"yesterday {d:t}" : d.Year == DateTime.Now.Year ? $"{d:d MMM}" : $"{d:d MMM yyyy}";
+        return t.TotalMinutes < 1 ? "just now" : t.TotalMinutes < 60 ? $"{(int)t.TotalMinutes} min ago" : d.Date == DateTime.Today ? $"today {d:t}" : d.Date == DateTime.Today.AddDays(-1) ? $"yesterday {d:t}" : d.Year == DateTime.Now.Year ? $"{d:d MMM} {d:t}" : $"{d:d MMM yyyy}";
     }
 }

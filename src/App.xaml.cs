@@ -192,9 +192,9 @@ public partial class App : Application
             Log.Write($"updated to {Version}"); Say($"Encore was updated to {Version}", 5); await Task.Run(Updates.Finish);
         }
         else if (Program.Has("--update-failed")) Say("The update did not work. Encore put the old version back.", 7, true);
-        // Version 1.0.0 kept these next to Encore.exe. Now they are in the app folder.
+        // Files only older versions need. 1.0.0 kept most of them next to Encore.exe, now they are in the app folder.
         if (Paths.Root != AppContext.BaseDirectory)
-            foreach (var f in new[] { "D3DCompiler_47_cor3.dll", "PenImc_cor3.dll", "PresentationNative_cor3.dll", "vcruntime140_cor3.dll", "wpfgfx_cor3.dll", "libgcc_s_seh-1.dll", "libstdc++-6.dll", "libvosk.dll", "libwinpthread-1.dll" })
+            foreach (var f in new[] { @"engine\encore_timer.dll", "D3DCompiler_47_cor3.dll", "PenImc_cor3.dll", "PresentationNative_cor3.dll", "vcruntime140_cor3.dll", "wpfgfx_cor3.dll", "libgcc_s_seh-1.dll", "libstdc++-6.dll", "libvosk.dll", "libwinpthread-1.dll" })
                 try { File.Delete(Path.Combine(Paths.Root, f)); } catch { }
     }
 

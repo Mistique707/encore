@@ -56,7 +56,7 @@ sealed class VideoBuffer
     readonly byte[] packet = new byte[188], pat = new byte[188], pmt = new byte[188];
     int fill, pmtPid = -1, blocksOut;
     bool havePat, havePmt, waitingKey = true;
-    string signature = "";
+    string signature = ""; Func<double, double>? label;
 
     public double KeepSeconds = 40;
     public bool ToDisk;
@@ -77,8 +77,8 @@ sealed class VideoBuffer
         get { lock (Sync) return (chunks.Count == 0 ? 0 : Math.Max(0, chunks.Last!.Value.End - chunks.First!.Value.Start), (long)blocksOut * BlockSize); }
     }
 
-    /// Called when a new ffmpeg process starts feeding us.
-    public void BeginSession(string sig) { lock (Sync) { signature = sig; fill = 0; havePat = havePmt = false; pmtPid = -1; waitingKey = true; } }
+    /// Called when a new ffmpeg process starts feeding us. `realTime` turns the time a frame says into the time it belongs to.
+    public void BeginSession(string sig, Func<double, double>? realTime = null) { lock (Sync) { signature = sig; label = realTime; fill = 0; havePat = havePmt = false; pmtPid = -1; waitingKey = true; } }
 
     public void Clear() { lock (Sync) { while (chunks.First != null) Evict(); pool.Clear(); waitingKey = true; LastPts = double.NegativeInfinity; } }
 
@@ -113,8 +113,13 @@ sealed class VideoBuffer
         else if (pid == 0x100 && unitStart && pos + 14 <= 188 && p[pos] == 0 && p[pos + 1] == 0 && p[pos + 2] == 1 && (p[pos + 7] & 0x80) != 0)
         {
             int q = pos + 9;
-            long raw = (long)(p[q] >> 1 & 7) << 30 | (long)p[q + 1] << 22 | (long)(p[q + 2] >> 1) << 15 | (long)p[q + 3] << 7 | (long)p[q + 4] >> 1;
+            long raw = Stamp(p, q);
             double t = raw / 90000.0; t += Math.Round((Clock.Now - t) / Wrap) * Wrap;
+            if (label != null)
+            {
+                double real = label(t); long by = (long)Math.Round((real - t) * 90000); t = real;
+                if (by != 0) { Stamp(p, q, raw + by); if ((p[pos + 7] & 0x40) != 0 && pos + 19 <= 188) Stamp(p, q + 5, Stamp(p, q + 5) + by); }
+            }
             Frames++;
             if (keyframe && havePat && havePmt) NewChunk(t);
             else if (!waitingKey && (long)blocksOut * BlockSize > MaxRam + 100_000_000) { Log.Write("buffer over its memory limit, starting over"); Clear(); } // an encoder without keyframes
@@ -122,6 +127,12 @@ sealed class VideoBuffer
             LastPts = t; chunks.Last!.Value.End = t;
         }
         if (!waitingKey) Append(p);
+    }
+
+    static long Stamp(byte[] p, int q) => (long)(p[q] >> 1 & 7) << 30 | (long)p[q + 1] << 22 | (long)(p[q + 2] >> 1) << 15 | (long)p[q + 3] << 7 | (long)p[q + 4] >> 1;
+    static void Stamp(byte[] p, int q, long v)
+    {
+        p[q] = (byte)(p[q] & 0xF1 | (int)(v >> 30 & 7) << 1); p[q + 1] = (byte)(v >> 22); p[q + 2] = (byte)((int)(v >> 15 & 0x7F) << 1 | 1); p[q + 3] = (byte)(v >> 7); p[q + 4] = (byte)((int)(v & 0x7F) << 1 | 1);
     }
 
     void NewChunk(double t)

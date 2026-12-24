@@ -16,7 +16,7 @@ $path = [Text.Encoding]::UTF8.GetBytes('app\Encore.dll'); [Array]::Copy($path, 0
 [IO.File]::WriteAllBytes("$out\Encore.exe", $exe); Remove-Item "$out\app\Encore.exe"
 
 New-Item -ItemType Directory -Force "$out\engine" | Out-Null
-Copy-Item "$root\vendor\ffmpeg\*" "$out\engine"; Copy-Item "$root\native\encore_timer.dll" "$out\engine"
+Copy-Item "$root\vendor\ffmpeg\*" "$out\engine"
 Copy-Item "$root\vendor\voice" "$out\voice" -Recurse -Force
 Copy-Item "$root\README.txt", "$root\LICENSES.txt" $out
 if ($NoZip) { return }
