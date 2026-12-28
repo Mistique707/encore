@@ -52,7 +52,7 @@ sealed class Engine : IDisposable
             bool asleep; lock (pauses) asleep = pauses.Contains("asleep");
             if (!asleep) sleepTicks = 0; else if (++sleepTicks > 60) Pause("asleep", false); // Windows never said it woke up, yet here we are
             if (!Paused && Games.Poll(S)) { Log.Write("game: " + (Games.Current is { } g ? g.Name + (g.Sure ? "" : " (full-screen app)") : "none")); lock (L) Sync(); Changed?.Invoke(); }
-            hiccup.Count(); if (Recorder.TakeStumble() is { Late: < 10 } s && ++hiccups <= 4) Log.Write(hiccup.Describe(s)); // a PC that cannot keep up must not fill the log
+            hiccup.Count(); if (Recorder.TakeStumble() is { Late: < 10, Held: < 10 } s && ++hiccups <= 4) Log.Write(hiccup.Describe(s)); // a PC that cannot keep up must not fill the log, and one that slept is no hiccup
             if (Clock.Now > nextHealth) { nextHealth = Clock.Now + 900; hiccups = 0; Log.Write("health: " + Health()); }
         }
         catch (Exception e) { Log.Write("tick: " + e); }

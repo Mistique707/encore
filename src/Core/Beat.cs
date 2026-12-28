@@ -28,7 +28,7 @@ sealed class Beat
     /// The frame of the first beat.
     public readonly long First;
     readonly int fps; readonly Queue<(long from, long skipped)> jumps = new();
-    long sent, back, shift, timed, told; double late, worst, held; Stumble? stumble; int stumbles;
+    long sent, shift, left, before, timed, told; double late, worst, held; Stumble? stumble; int stumbles;
 
     public Beat(int fps) { this.fps = fps; First = (long)Math.Ceiling(Clock.Now * fps); }
 
@@ -61,7 +61,7 @@ sealed class Beat
     /// is taken for 0.1 to 0.7 s, by a driver for example, and a thread that is due to run there has to wait, however urgent it is.
     public void Run(Stream pipe, CancellationToken stop)
     {
-        next = First; normal = long.MaxValue; var spare = new Thread(() => Send(pipe, stop, 1)) { IsBackground = true, Name = "beat 2" };
+        next = First; strict = First + fps; var spare = new Thread(() => Send(pipe, stop, 1)) { IsBackground = true, Name = "beat 2" };
         spare.Start(); Send(pipe, stop, 0); spare.Join();
     }
 
@@ -81,27 +81,33 @@ sealed class Beat
             }
         }
     }
-    readonly object turn = new(); long next, normal; volatile bool over;
+    readonly object turn = new(); long next, strict; double began; volatile bool over;
 
     void One(Stream pipe, long n)
     {
-        double at = Clock.Now, by = at - n / (double)fps; bool settled = n > First + fps;
-        if (settled) lock (jumps) { timed++; late += by; worst = Math.Max(worst, by); if (by > 0.05) Stumbled(at, by); }
-        long now = (long)(at * fps), came = Volatile.Read(ref back), away = sent - came;
-        if (came > 0) normal = Math.Min(normal, away); // how many frames the encoder always holds
-        // A PC that cannot keep up gets fewer beats. Otherwise they would queue, and pictures would be taken later and later.
-        // ffmpeg still counts on without a gap, so that the encoder does not get extra work. Label puts that right.
-        bool jump = now - n > fps / 10; if (jump) n = now; next = n + 1;
-        if (!jump && came > 0 && away > normal + Math.Max(6, fps / 8)) { if (settled) lock (jumps) Stumbled(at, by); return; }
-        long skipped = n - First - sent;
-        if (skipped != Skipped) { Skipped = skipped; lock (jumps) { jumps.Enqueue((sent, skipped)); if (!settled) told = skipped; } } // what passed while ffmpeg started is no hiccup
-        pipe.Write(Line(sent)); pipe.Flush(); sent++; held = Clock.Now - at;
+        // The pipe holds nothing (see Ffmpeg.StartCapture). So this takes until ffmpeg reads the beat, which it does right before it takes the picture.
+        double at = Clock.Now, by = at - n / (double)fps; pipe.Write(Line(sent)); pipe.Flush();
+        double done = Clock.Now; long now = (long)(done * fps); if (began == 0) began = done;
+        // A picture that was taken later than planned is for a later frame, and those in between are left out. So sound and picture stay together on a PC
+        // that cannot keep up. Only a short delay now and then is made up for. ffmpeg still counts on without a gap, so that the encoder does not get
+        // extra work. Label puts that right.
+        if (now - n > (n < strict ? 0 : fps / 30)) { n = now; strict = n + fps; }
+        lock (jumps)
+        {
+            bool settled = at > began + 1, gap = n - First - sent != left; held = done - at;
+            if (gap) jumps.Enqueue((sent, left = n - First - sent));
+            if (!settled) before = left; // what passed while ffmpeg started
+            else { Skipped = left - before; timed++; late += by; worst = Math.Max(worst, by); if (gap || by > 0.05 || held > 0.05) Stumbled(done, by); }
+            Volatile.Write(ref sent, sent + 1);
+        }
+        next = n + 1;
     }
 
     /// The time a frame really belongs to, given the time ffmpeg counted.
     public double Label(double time)
     {
-        long i = (long)Math.Round(time * fps) - First; Volatile.Write(ref back, i + 1);
+        long i = (long)Math.Round(time * fps) - First;
+        for (int k = 0; k < 50 && i == Volatile.Read(ref sent); k++) Thread.Sleep(1); // a frame can be back before One has noted when its beat was read
         lock (jumps) while (jumps.TryPeek(out var j) && j.from <= i) { shift = j.skipped; jumps.Dequeue(); }
         return shift == 0 ? time : time + shift / (double)fps;
     }

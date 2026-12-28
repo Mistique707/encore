@@ -47,6 +47,7 @@ Then run `publish.ps1`. The folder, the zip and `update.json` appear in `dist`.
 | --- | --- |
 | Capture process, encoder choice, restart after display changes | `src/Core/Recorder.cs` |
 | When each frame is captured, and what happens when a PC cannot keep up | `src/Core/Beat.cs` |
+| Why a recording fell behind, for the log | `src/Core/Hiccup.cs` |
 | Rolling video buffer and its memory limit | `src/Core/VideoBuffer.cs` |
 | PC sound and microphone, kept in sync with the video | `src/Core/Audio.cs` |
 | Voice commands | `src/Core/Voice.cs` |
@@ -55,6 +56,6 @@ Then run `publish.ps1`. The folder, the zip and `update.json` appear in `dist`.
 | Discord presence | `src/Core/Discord.cs` |
 | Updates | `src/Core/Updater.cs` |
 
-`tests` has a console program that checks these parts. Its `capture` mode records a flashing, beeping window, and `analyze.py` measures sync, frame pacing and colors of the result. `pace` measures how fresh every captured picture is, and `lost` what a display mode change costs.
+`tests` has a console program that checks these parts. Its `capture` mode records a flashing, beeping window, and `analyze.py` measures sync, frame pacing and colors of the result. `pace` measures how fresh every captured picture is, and `lost` what a display mode change costs. `hiccup` holds up parts of a recording on purpose and checks what that costs and what the log says.
 
 Third-party licenses are in [LICENSES.txt](LICENSES.txt).

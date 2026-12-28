@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.Pipes;
 using System.Runtime.InteropServices;
 namespace Encore;
 
@@ -11,6 +12,8 @@ static class Ffmpeg
     [DllImport("kernel32.dll")] static extern bool SetProcessInformation(IntPtr p, int c, int[] i, int l);
     [DllImport("gdi32.dll")] static extern int D3DKMTSetProcessSchedulingPriorityClass(IntPtr p, int cls);
     [DllImport("kernel32.dll")] static extern uint SetErrorMode(uint mode);
+    [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int which);
+    [DllImport("kernel32.dll")] static extern bool SetStdHandle(int which, IntPtr h);
     // Children inherit this: if ffmpeg cannot start, Encore says so, instead of Windows showing an error box over the game.
     static Ffmpeg() => SetErrorMode(SetErrorMode(1) | 1);
     // Capture normally needs about 300 MB. If a graphics driver leaks, it gets restarted instead of eating the PC's memory.
@@ -29,6 +32,21 @@ static class Ffmpeg
     /// Opt out of EcoQoS speed and timer throttling (Windows 11 applies both to windowless processes).
     public static void NoThrottle(IntPtr process) => SetProcessInformation(process, 4, new[] { 1, 5, 0 }, 12);
 
+    static readonly object starting = new(); // a program that starts inherits what is open for another one
+
+    /// Starts a recording. The pipe for its beats holds nothing, so that writing one takes until ffmpeg reads it (see Beat). The pipes .NET makes hold
+    /// 4 KB. So this one is made here, and ffmpeg gets it the way it would get Encore's own input.
+    public static Process StartCapture(IEnumerable<string> args, out Stream beats)
+    {
+        lock (starting)
+        {
+            var pipe = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.Inheritable, 1); IntPtr own = GetStdHandle(-10);
+            try { SetStdHandle(-10, pipe.ClientSafePipeHandle.DangerousGetHandle()); beats = pipe; return Start(args, false, true, true); }
+            catch { pipe.Dispose(); throw; }
+            finally { SetStdHandle(-10, own); pipe.DisposeLocalCopyOfClientHandle(); }
+        }
+    }
+
     public static Process Start(IEnumerable<string> args, bool stdin, bool stdout, bool realtime)
     {
         var si = new ProcessStartInfo(Paths.Ffmpeg)
@@ -39,7 +57,7 @@ static class Ffmpeg
         };
         foreach (var a in args) si.ArgumentList.Add(a);
         Process p;
-        try { p = Process.Start(si)!; }
+        try { lock (starting) p = Process.Start(si)!; }
         catch (System.ComponentModel.Win32Exception e) { Log.Write("ffmpeg does not start: " + e.Message); throw new IOException(e.NativeErrorCode is (>= 4550 and <= 4559) or (>= 4580 and <= 4583) or 1260 or 577 ? Blocked : e.NativeErrorCode is 2 or 3 or 193 ? Broken : "ffmpeg does not start. " + e.Message, e); }
         try
         {

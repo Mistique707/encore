@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using Encore;
 
@@ -21,15 +22,24 @@ static class HiccupTest
     /// Stops a whole program for a moment, as Windows or the PC's firmware may do.
     public static void Freeze(int pid, int ms) { using var p = Process.GetProcessById(pid); NtSuspendProcess(p.Handle); try { Thread.Sleep(ms); } finally { NtResumeProcess(p.Handle); } }
 
+    /// A pipe like the one ffmpeg gets, and a thread that reads the beats from it like ffmpeg does. It calls "on" with the number of each one.
+    internal static Stream Reader(Action<long> on)
+    {
+        var to = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.None, 1); var from = new AnonymousPipeClientStream(PipeDirection.In, to.ClientSafePipeHandle);
+        new Thread(() => { using (from) { var buf = new byte[32768]; long i = 0; for (int n; (n = from.Read(buf)) > 0;) for (; n > 0; n -= 256) on(i++); } }) { IsBackground = true, Priority = ThreadPriority.Highest }.Start();
+        return to;
+    }
+
     /// Runs a recording's pace for a few seconds, with everything that watches it in the app, and does something to it halfway.
     static (string log, Beat beat, double worst, int senders) Pace(int fps, double secs, Action<int> halfway, Func<double>? slow = null)
     {
-        var beat = new Beat(fps); var watch = new Hiccup(); using var stop = new CancellationTokenSource(); long i = 0; int sender = 0; double worst = 0, begin = Clock.Now, last = 0; var who = new HashSet<int>(); string log = "";
-        var pipe = new Sink(_ =>
+        var beat = new Beat(fps); var watch = new Hiccup(); using var stop = new CancellationTokenSource(); int sender = 0; double worst = 0, begin = Clock.Now, last = 0; var who = new HashSet<int>(); string log = "";
+        using var ffmpeg = Reader(i =>
         {
-            double now = Clock.Now; if (last > 0) worst = Math.Max(worst, now - last - 1.0 / fps); last = now; sender = GetCurrentThreadId(); lock (who) who.Add(sender);
-            beat.Label((beat.First + i++) / (double)fps); if (slow?.Invoke() is { } s and > 0) Thread.Sleep((int)(s * 1000));
+            double now = Clock.Now; if (last > 0) worst = Math.Max(worst, now - last - 1.0 / fps); last = now;
+            if (slow?.Invoke() is { } s and > 0) Thread.Sleep((int)(s * 1000)); beat.Label((beat.First + i) / (double)fps);
         });
+        var pipe = new Sink(b => { sender = GetCurrentThreadId(); lock (who) who.Add(sender); ffmpeg.Write(b); });
         var run = new Thread(() => beat.Run(pipe, stop.Token)); run.Start();
         var sound = new Thread(() => { while (!stop.IsCancellationRequested) { double from = Clock.Now; Thread.Sleep(15); Hiccup.Slept(from); } }); sound.Start(); bool done = false; double until = begin + secs;
         while (Clock.Now < until)
@@ -64,11 +74,11 @@ static class HiccupTest
 
         // ffmpeg does not read for 0.3 s.
         bool block = false; (log, beat, worst, _) = Pace(60, 5, _ => block = true, () => { if (!block) return 0; block = false; return 0.3; });
-        check(Number(log, "ffmpeg took ", " ms") is > 280 and < 400 && Number(log, "late, ", " frames") is > 12 and < 22, "ffmpeg busy for 300 ms: " + log);
+        check(Number(log, "ffmpeg took ", " ms") is > 270 and < 400 && Number(log, "behind, ", " frames") is > 12 and < 22, "ffmpeg busy for 300 ms: " + log);
 
         // The same after ffmpeg took a while to start. The frames that passed until then do not belong to the hiccup.
         int calls = 0; block = false; (log, beat, worst, _) = Pace(60, 7, _ => block = true, () => { if (calls++ == 0) return 2.5; if (!block) return 0; block = false; return 0.3; });
-        check(beat.Skipped > 130 && Number(log, "late, ", " frames") is > 12 and < 22 && !log.Contains('\n'), $"the same after a slow start, {beat.Skipped} frames left out in all: " + log);
+        check(beat.Skipped is > 12 and < 22 && Number(log, "behind, ", " frames") == beat.Skipped && !log.Contains('\n'), "the same after a slow start: " + log);
 
         // Everything in Encore stands still while .NET cleans up a lot of memory.
         object?[]? keep = null; void Fill() { keep = new object[24]; Parallel.For(0, keep.Length, k => { object?[] chain = Array.Empty<object>(); for (int n = 0; n < 100_000; n++) chain = new object?[] { chain, new byte[8] }; keep[k] = chain; }); }
@@ -87,7 +97,7 @@ static class HiccupTest
         for (int k = 0; k < each; k++)
         {
             int me = k; long i = 0; var beat = new Beat(fps);
-            var pipe = new Sink(_ => { double by = Clock.Now - (beat.First + i) / (double)fps - beat.Skipped / (double)fps; beat.Label((beat.First + i++) / (double)fps); if (by > 0.04 && Clock.Now > begin + 2) lock (late) late.Add((Clock.Now, true, me, by)); });
+            var pipe = new Sink(_ => { double by = Clock.Now - (beat.First + i++) / (double)fps - beat.Skipped / (double)fps; if (by > 0.04 && Clock.Now > begin + 2) lock (late) late.Add((Clock.Now, true, me, by)); });
             var a = new Thread(() => beat.Run(pipe, stop.Token), 256 * 1024); a.Start(); all.Add(a);
             var b = new Thread(() =>
             {

@@ -35,6 +35,7 @@ IF SOMETHING IS WRONG
   "Let desktop apps access your microphone".
 - F8 does nothing: another app (Medal, for example) uses F8. Pick another key on the Hotkeys page.
 - The game is black in clips: set the game to Borderless or Fullscreen Windowed.
+- A clip stutters: open encore.log in the "data" folder. Lines with "hiccup" say what held up the recording.
 - Protected video (Netflix and similar) is always black. That is by design in Windows.
 - Encore says that Windows blocks a part of it: that is Smart App Control (Windows Security > App & browser control).
   It can stop programs that are not signed.

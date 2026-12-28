@@ -64,15 +64,14 @@ if (mode == "units")
     // ---- the beat that paces a recording
     {
         var b = new Beat(120); string l = System.Text.Encoding.ASCII.GetString(b.Line(7)); Check(l.Length == 256 && l.TrimEnd('\n') == $"15 {b.First + 7} 1/120", "beat: line for ffmpeg");
-        // A recording that keeps up: every beat is on time and nothing is left out.
-        var came = new List<double>(); long i = 0; using var stop = new CancellationTokenSource(); var fast = new Sink(_ => { came.Add(Clock.Now); b.Label((b.First + i++) / 120.0); });
-        var th = new Thread(() => b.Run(fast, stop.Token)); th.Start(); Thread.Sleep(2000); stop.Cancel(); th.Join();
-        var off = came.Select((x, n) => (x - (b.First + n) / 120.0) * 1000).Order().ToArray(); Check(came.Count is > 230 and < 245 && b.Skipped == 0 && off[0] > -0.01 && off[off.Length / 2] < 1.5, $"beat: {came.Count} in 2 s at 120 fps, late by {off[off.Length / 2]:F2} ms (median), {off[(int)(off.Length * .99)]:F2} ms (99 %)");
-        // One that can only do 40 of 60 frames a second, and hands them out 5 frames later.
-        var slow = new Beat(60); var wait = new System.Collections.Concurrent.BlockingCollection<(long n, double sent)>(8); var err = new List<double>(); using var stop2 = new CancellationTokenSource();
-        var enc = new Thread(() => { var held = new Queue<(long n, double sent)>(); foreach (var x in wait.GetConsumingEnumerable()) { Thread.Sleep(25); held.Enqueue((x.n, Clock.Now)); if (held.Count > 5) { var o = held.Dequeue(); err.Add(o.sent - slow.Label((slow.First + o.n) / 60.0)); } } }); enc.Start();
-        long j = 0; var th2 = new Thread(() => slow.Run(new Sink(_ => wait.Add((j++, Clock.Now))), stop2.Token)); th2.Start(); Thread.Sleep(6000); stop2.Cancel(); th2.Join(); wait.CompleteAdding(); enc.Join();
-        var later = err.Skip(err.Count / 3).ToArray(); Check(slow.Skipped > 60 && later.Max() < 0.45 && later.Min() > 0 && later[^1] < 0.45, $"beat: a PC that is too slow leaves out {slow.Skipped} frames, and labels stay within {later.Max() * 1000:F0} ms of real time");
+        // A recording that keeps up: every beat is on time, and nothing is left out.
+        var came = new List<double>(); using var stop = new CancellationTokenSource(); var th = new Thread(() => b.Run(new Sink(_ => came.Add(Clock.Now)), stop.Token)); th.Start(); Thread.Sleep(2000); stop.Cancel(); th.Join();
+        var off = came.Select((x, n) => (x - b.Label((b.First + n) / 120.0)) * 1000).Order().ToArray(); Check(came.Count is > 230 and < 245 && b.Skipped == 0 && off[0] > -0.01 && off[off.Length / 2] < 1.5, $"beat: {came.Count} in 2 s at 120 fps, {b.Skipped} left out, late by {off[off.Length / 2]:F2} ms (median), {off[(int)(off.Length * .99)]:F2} ms (99 %)");
+        // One that needs 1.5 s to start, can only do 40 of 60 frames a second, and hands them out 5 frames later. Every frame has to carry the time at which its beat was read.
+        var slow = new Beat(60); var err = new List<double>(); var inside = new Queue<(long i, double read)>(); using var stop2 = new CancellationTokenSource();
+        using var pipe = HiccupTest.Reader(i => { if (i == 0) Thread.Sleep(1500); inside.Enqueue((i, Clock.Now)); Thread.Sleep(25); if (inside.Count > 5) { var o = inside.Dequeue(); double e = o.read - slow.Label((slow.First + o.i) / 60.0); if (o.i > 0) lock (err) err.Add(e); } });
+        var th2 = new Thread(() => slow.Run(pipe, stop2.Token)); th2.Start(); Thread.Sleep(6000); stop2.Cancel(); th2.Join();
+        lock (err) Check(slow.Skipped > 60 && err.Max() < 0.025 && err.Min() > -0.005 && err.Count > 120, $"beat: a PC that is too slow leaves out {slow.Skipped} frames and does {err.Count}, and every label is right to {Math.Max(err.Max(), -err.Min()) * 1000:F0} ms");
     }
     {
         var b2 = new VideoBuffer { KeepSeconds = 100 }; var ts2 = new Ts(); double t0 = Math.Ceiling(Clock.Now) + 20; b2.BeginSession("x", x => x < t0 + 1.5 ? x : x + 0.25); var src = new MemoryStream();
@@ -146,6 +145,19 @@ else if (mode == "memory")
     Console.WriteLine($"start {Mb()} MB"); double t0 = Clock.Now; var v = new VoiceListener("Encore", says, Sensitivity.Balanced); while (!v.Ready && v.Error == "") Thread.Sleep(10); long loaded = Mb(); Check(loaded < 650, $"voice model loaded in {Clock.Now - t0:F2} s, {loaded} MB");
     var rng = new Random(1); var b = new short[4800]; for (int k = 0; k < 2; k++) { for (int i = 0; i < 600; i++) { for (int j = 0; j < b.Length; j++) b[j] = (short)rng.Next(-6000, 6000); v.Feed(b); Thread.Sleep(9); } Console.WriteLine($"after {(k + 1) * 60}s of constant noise {Mb()} MB, managed {GC.GetTotalMemory(false) / 1_000_000} MB"); }
     v.Dispose(); Console.WriteLine($"voice disposed {Mb()} MB");
+}
+else if (mode == "again")
+{
+    // What stays behind when voice control or a sound device starts over: a changed setting or an unplugged headset does that.
+    var me = Process.GetCurrentProcess(); string Use() { GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect(); me.Refresh(); return $"{me.PrivateMemorySize64 / 1_000_000} MB, {me.HandleCount} handles, {me.Threads.Count} threads"; }
+    var says = new[] { (VoiceCommand.Clip, "clip that"), (VoiceCommand.Stop, "stop clipping"), (VoiceCommand.Start, "start clipping") }; var rng = new Random(1); var b = new short[4800]; Console.WriteLine("start: " + Use());
+    for (int k = 0; k < 6; k++)
+    {
+        var v = new VoiceListener("Encore", says, k % 2 == 0 ? Sensitivity.Balanced : Sensitivity.Relaxed); while (!v.Ready && v.Error == "") Thread.Sleep(10);
+        for (int i = 0; i < 80; i++) { for (int j = 0; j < b.Length; j++) b[j] = (short)rng.Next(-6000, 6000); v.Feed(b); Thread.Sleep(20); }
+        string on = Use(); v.Dispose(); Thread.Sleep(300); Console.WriteLine($"voice {k + 1}: on {on}; off {Use()}");
+    }
+    for (int k = 0; k < 6; k++) { using (var a1 = new AudioSource(false, "", 1, (_, _) => { })) using (var a2 = new AudioSource(true, "", 2, (_, _) => { })) Thread.Sleep(900); Thread.Sleep(200); Console.WriteLine($"microphone and speakers {k + 1}: {Use()}"); }
 }
 else if (mode == "discord")
 {
@@ -357,13 +369,15 @@ else if (mode == "pace")
     }) { IsBackground = true }; ui.SetApartmentState(ApartmentState.STA); ui.Start();
     using var e = new Engine(s); e.Start(); double w0 = Clock.Now; while (!e.Buffering && Clock.Now - w0 < 20) Thread.Sleep(20);
     Thread.Sleep(7000); double end = Clock.Now, start = end - 5; long f0 = e.Recorder.Buffer.Frames; Thread.Sleep(1500); double real = (e.Recorder.Buffer.Frames - f0) / 1.5;
-    string ts = Path.Combine(Paths.Temp, "pace.ts"), raw = Path.Combine(Paths.Temp, "pace.raw"), crc = Path.Combine(Paths.Temp, "pace.txt");
+    string own = Path.Combine(Paths.Temp, "pace" + Environment.ProcessId), ts = own + ".ts", raw = own + ".raw", crc = own + ".txt";
     using (var sn = e.Recorder.Buffer.Take(start, end)!) using (var o = File.Create(ts)) sn.CopyTo(o);
     double k = e.Recorder.Size.w / (double)target.W; int P(double v) => (int)(v * k) / 2 * 2;
     var (rc, log) = await Ffmpeg.Run(new[] { "-loglevel", "error", "-copyts", "-i", ts, "-map", "0:v", "-fps_mode", "passthrough", "-vf", $"crop={P(120)}:{P(80)}:{P(120)}:{P(100)},scale=1:1:flags=area,format=gray", "-f", "rawvideo", "-y", raw, "-map", "0:v", "-c", "copy", "-f", "framecrc", "-y", crc });
     var lum = File.ReadAllBytes(raw); var at = File.ReadAllLines(crc).Where(l => l.StartsWith("0,")).Select(l => long.Parse(l.Split(',')[2]) / 90000.0).ToArray(); int m = Math.Min(lum.Length, at.Length);
     var seen = Enumerable.Range(1, Math.Max(0, m - 1)).Where(i => lum[i] > 128 != lum[i - 1] > 128).Select(i => at[i]).ToArray(); double[] shown; lock (flips) shown = flips.Where(x => x > at[0] + 0.1 && x < at[m - 1] - 0.3).ToArray();
-    var late = shown.Select(x => seen.Length == 0 ? 9999 : (seen.MinBy(y => Math.Abs(y - x)) - x) * 1000).Order().ToArray(); double Q(double q) => late[(int)((late.Length - 1) * q)]; var gaps = at.Take(m).Skip(1).Zip(at, (b, a) => (b - a) * s.Fps).ToArray();
+    // Flips come every 80 to 200 ms, so a recording that is off by more than that has to be lined up first: which shift makes most of them fit?
+    double lag = Enumerable.Range(-500, 1001).Select(i => i * 0.002).MaxBy(l => shown.Count(x => seen.Any(y => Math.Abs(y - x - l) < 0.025)) - Math.Abs(l) / 100);
+    var late = shown.Select(x => seen.Length == 0 ? 9999 : (seen.MinBy(y => Math.Abs(y - x - lag)) - x) * 1000).Order().ToArray(); double Q(double q) => late[(int)((late.Length - 1) * q)]; var gaps = at.Take(m).Skip(1).Zip(at, (b, a) => (b - a) * s.Fps).ToArray();
     Console.WriteLine($"{e.Recorder.Encoder} {s.Fps} fps on {target.Gpu}: {real:F1} frames/s, {gaps.Count(g => g > 1.5)} gaps (longest {gaps.Max() / s.Fps * 1000:F0} ms), {shown.Length} flips, {seen.Length} seen; label minus real time: median {Q(0.5):F1} ms, 5-95 % {Q(0.05):F1} to {Q(0.95):F1}, min {late[0]:F1}, max {late[^1]:F1}");
     if (args.Contains("check")) Check(Q(0.05) > -5 && Q(0.95) < 1000.0 / s.Fps + 30 && real > s.Fps * 0.97, "pictures carry the right time"); foreach (var x in new[] { ts, raw, crc }) File.Delete(x);
 }

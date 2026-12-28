@@ -214,7 +214,7 @@ sealed class Recorder
 
         double t0 = Clock.Now, last = t0 + patience - 5; long f0 = Buffer.Frames; bool fault = false, stalled = false;
         var err = new Queue<string>();
-        using var p = Ffmpeg.Start(args, true, true, true);
+        using var p = Ffmpeg.StartCapture(args, out var beats);
         proc = p; if (stop.IsCancellationRequested) Kill(p);
         p.ErrorDataReceived += (_, e) =>
         {
@@ -227,7 +227,7 @@ sealed class Recorder
         };
         p.BeginErrorReadLine();
         Buffer.BeginSession($"{c.Encoder} {w}x{h} {s.Fps} {rate}", beat.Label);
-        var pacer = new Thread(() => beat.Run(p.StandardInput.BaseStream, stop)) { IsBackground = true, Name = "beat" }; pacer.Start();
+        var pacer = new Thread(() => beat.Run(beats, stop)) { IsBackground = true, Name = "beat" }; pacer.Start();
         using var dog = new Timer(_ => { if (Clock.Now - Volatile.Read(ref last) > 5) { stalled = true; Log.Write("capture stalled, restarting"); Kill(p); } }, null, 1000, 1000);
         var buf = new byte[188 * 512]; var so = p.StandardOutput.BaseStream; int n; bool announced = false;
         try
@@ -244,7 +244,7 @@ sealed class Recorder
         }
         catch (IOException) { }
         Kill(p); bool gone = p.WaitForExit(3000); if (proc == p) proc = null; if (this.beat == beat) this.beat = null;
-        pacer.Join(1000); try { p.StandardInput.Close(); } catch (IOException) { }
+        pacer.Join(1000); beats.Dispose();
         if (beat.Skipped > s.Fps) Log.Write($"left out {beat.Skipped} frames to keep up");
         if (gone && Buffer.Frames == f0 && Ffmpeg.Refused(p.ExitCode) is { } why) throw new IOException(why);
         lock (err) return (Buffer.Frames - f0, string.Join(" / ", err), Clock.Now - t0, fault, stalled);
