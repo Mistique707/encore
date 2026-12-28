@@ -3,7 +3,7 @@ using System.Drawing;
 using System.Windows.Forms;
 using Encore;
 
-// Usage: EncoreTests units|games|memory|voice|say|words|discord|discord-real|update|pause|lost|damaged|slow|handles|stress|soak|pace|capture [args]
+// Usage: EncoreTests units|games|memory|voice|say|words|discord|discord-real|update|pause|lost|hiccup|beats <minutes>|damaged|slow|handles|stress|soak|pace|capture [args]
 // Standing in for ffmpeg on a slow PC (see "slow" below). The plan has lines like "ddagrab 14000": wait that many ms once, or every
 // time with "always" behind it, when the word is in the arguments. Then it runs the real ffmpeg.
 if (Environment.GetEnvironmentVariable("ENCORE_SLOW") is { Length: > 0 } script)
@@ -236,6 +236,9 @@ else if (mode == "words")
 }
 else if (mode == "update") await UpdateTests.Run(Check, args);
 else if (mode == "lost") LostTest.Run(Check, args.Length > 1 ? args[1] : "");
+else if (mode == "hiccup") HiccupTest.Run(Check);
+else if (mode == "beats") HiccupTest.Compare(double.Parse(args[1]), args.Length > 2 ? int.Parse(args[2]) : 16);
+else if (mode == "freeze") HiccupTest.Freeze(int.Parse(args[1]), int.Parse(args[2]));
 else if (mode == "soak")
 {
     // Where does the memory go over time? args: minutes, then "novoice", "nocapture" to leave parts out

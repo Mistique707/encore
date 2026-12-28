@@ -13,7 +13,7 @@ sealed class Engine : IDisposable
     AudioSource? pc, mic; volatile AudioTrack? pcTrack, micTrack;
     readonly System.Threading.Timer tick; readonly SemaphoreSlim saving = new(1); readonly object L = new();
     string recKey = "", pcKey = "", micKey = "", trackKey = "", voiceKey = ""; IntPtr recMonitor; double lastTrigger = -10, nextHealth = 60; bool disposed;
-    readonly HashSet<string> pauses = new();
+    readonly HashSet<string> pauses = new(); readonly Hiccup hiccup = new(); int hiccups;
 
     public event Action? Changed;                       // any status change
     public event Action<double>? Clipping;              // trigger accepted
@@ -52,7 +52,8 @@ sealed class Engine : IDisposable
             bool asleep; lock (pauses) asleep = pauses.Contains("asleep");
             if (!asleep) sleepTicks = 0; else if (++sleepTicks > 60) Pause("asleep", false); // Windows never said it woke up, yet here we are
             if (!Paused && Games.Poll(S)) { Log.Write("game: " + (Games.Current is { } g ? g.Name + (g.Sure ? "" : " (full-screen app)") : "none")); lock (L) Sync(); Changed?.Invoke(); }
-            if (Clock.Now > nextHealth) { nextHealth = Clock.Now + 900; Log.Write("health: " + Health()); }
+            hiccup.Count(); if (Recorder.TakeStumble() is { Late: < 10 } s && ++hiccups <= 4) Log.Write(hiccup.Describe(s)); // a PC that cannot keep up must not fill the log
+            if (Clock.Now > nextHealth) { nextHealth = Clock.Now + 900; hiccups = 0; Log.Write("health: " + Health()); }
         }
         catch (Exception e) { Log.Write("tick: " + e); }
         finally { ticking = 0; }
@@ -62,7 +63,7 @@ sealed class Engine : IDisposable
     public string Health()
     {
         using var p = System.Diagnostics.Process.GetCurrentProcess();
-        return $"{p.PrivateMemorySize64 >> 20} MB ({GC.GetTotalMemory(false) >> 20} managed), {p.HandleCount} handles, {p.Threads.Count} threads, buffer {Recorder.Buffer.Usage.ramBytes >> 20} MB, capture {Recorder.CaptureMb} MB, {Recorder.Restarts} capture restarts, {Recorder.Pace}";
+        return $"{p.PrivateMemorySize64 >> 20} MB ({GC.GetTotalMemory(false) >> 20} managed), {p.HandleCount} handles, {p.Threads.Count} threads, buffer {Recorder.Buffer.Usage.ramBytes >> 20} MB, capture {Recorder.CaptureMb} MB, {Recorder.Restarts} capture restarts, {Recorder.Pace}{(Hiccup.OnBattery ? ", on battery" : "")}";
     }
 
     /// Stops capture and microphone while the PC is locked or asleep: there is nothing to record, and drivers get to rest.

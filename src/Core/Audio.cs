@@ -188,7 +188,7 @@ sealed class AudioSource : IDisposable
         var fmt = new WaveFormat(AudioTrack.Rate, 16, channels);
         const uint autoConvert = 0x80000000, goodResampler = 0x08000000;
         var flags = unchecked((AudioClientStreamFlags)(autoConvert | goodResampler | (loopback ? 0x00020000u : 0u)));
-        client.Initialize(AudioClientShareMode.Shared, flags, 2_000_000, 0, fmt, Guid.Empty);
+        client.Initialize(AudioClientShareMode.Shared, flags, 10_000_000, 0, fmt, Guid.Empty); // Windows keeps a second of sound for us, should this thread be held up
         var cap = client.AudioCaptureClient; client.Start(); Error = "";
         Log.Write($"{thread.Name}: {DeviceName}");
         short[] zeros = Array.Empty<short>(); double nextCheck = Clock.Now + 2; string? next = null;
@@ -196,12 +196,12 @@ sealed class AudioSource : IDisposable
         {
             while (!stop)
             {
-                Thread.Sleep(15);
+                double from = Clock.Now; Thread.Sleep(15); Hiccup.Slept(from);
                 while (cap.GetNextPacketSize() > 0)
                 {
                     var p = cap.GetBuffer(out int n, out var bf, out long _, out long qpc);
                     double t = Clock.FromQpc100ns(qpc), now = Clock.Now, len = n / (double)AudioTrack.Rate;
-                    if (qpc == 0 || (bf & AudioClientBufferFlags.TimestampError) != 0 || Math.Abs(now - t) > 1) t = now - len;
+                    if (qpc == 0 || (bf & AudioClientBufferFlags.TimestampError) != 0 || Math.Abs(now - t) > 2) t = now - len;
                     if ((bf & AudioClientBufferFlags.Silent) != 0)
                     {
                         if (zeros.Length < n * channels) zeros = new short[n * channels];

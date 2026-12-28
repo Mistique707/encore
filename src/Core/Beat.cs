@@ -21,11 +21,14 @@ sealed class Beat
     }
     [DllImport("kernel32.dll")] static extern IntPtr GetCurrentThread();
     [DllImport("kernel32.dll")] static extern bool SetThreadPriority(IntPtr t, int p);
+    [DllImport("kernel32.dll")] static extern ulong SetThreadAffinityMask(IntPtr t, ulong mask);
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll")] static extern bool GetProcessAffinityMask(IntPtr p, out ulong process, out ulong system);
 
     /// The frame of the first beat.
     public readonly long First;
     readonly int fps; readonly Queue<(long from, long skipped)> jumps = new();
-    long sent, back, shift, timed; double late, worst;
+    long sent, back, shift, timed, told; double late, worst, held; Stumble? stumble; int stumbles;
 
     public Beat(int fps) { this.fps = fps; First = (long)Math.Ceiling(Clock.Now * fps); }
 
@@ -35,37 +38,64 @@ sealed class Beat
     /// How punctual the beats were since this was last asked.
     public string Report()
     {
-        lock (jumps) { string r = $"beat {(timed == 0 ? 0 : late / timed * 1000):F1} ms late (worst {worst * 1000:F0}), {Skipped} frames left out"; timed = 0; late = worst = 0; return r; }
+        lock (jumps) { string r = $"beat {(timed == 0 ? 0 : late / timed * 1000):F1} ms late (worst {worst * 1000:F0}), {stumbles} hiccups, {Skipped} frames left out"; timed = stumbles = 0; late = worst = 0; return r; }
     }
+
+    /// Where the recording fell behind since this was last asked, as soon as it is over.
+    public Stumble? TakeStumble()
+    {
+        lock (jumps)
+        {
+            if (stumble is not { } s || Clock.Now - s.At < 0.5) return null;
+            s = s with { Frames = Skipped - told }; stumble = null; told = Skipped; stumbles++; return s;
+        }
+    }
+    void Stumbled(double at, double by) => stumble = stumble is { } s ? s with { Late = Math.Max(s.Late, by), Held = Math.Max(s.Held, held) } : new(at, by, held, 0);
 
     /// What ffmpeg's fsync filter reads for beat i: "let picture number a through as frame b". It always fetches one picture in advance, which is
     /// old by the time the next beat comes. So every beat skips that one and uses the next: pictures 1, 3, 5... It reads 256 bytes at a time.
     internal ReadOnlySpan<byte> Line(long i) { line.AsSpan().Fill((byte)'\n'); Utf8.TryWrite(line, $"{2 * i + 1} {First + i} 1/{fps}", out _); return line; }
     readonly byte[] line = new byte[256];
 
-    /// Runs until the pipe breaks.
+    /// Runs until the pipe breaks. Two threads on different processors wait for every beat, and the first one there sends it. Now and then one processor
+    /// is taken for 0.1 to 0.7 s, by a driver for example, and a thread that is due to run there has to wait, however urgent it is.
     public void Run(Stream pipe, CancellationToken stop)
     {
+        next = First; normal = long.MaxValue; var spare = new Thread(() => Send(pipe, stop, 1)) { IsBackground = true, Name = "beat 2" };
+        spare.Start(); Send(pipe, stop, 0); spare.Join();
+    }
+
+    void Send(Stream pipe, CancellationToken stop, int which)
+    {
         SetThreadPriority(GetCurrentThread(), 15); // it only ever works for microseconds
-        using var timer = new FineTimer(); long normal = long.MaxValue;
-        try
+        const ulong half = 0x3333333333333333; // every other core for each of them, if there are enough
+        if (GetProcessAffinityMask(GetCurrentProcess(), out var all, out _) && (all & half) != 0 && (all & ~half) != 0) SetThreadAffinityMask(GetCurrentThread(), all & (which == 0 ? half : ~half));
+        using var timer = new FineTimer();
+        while (!stop.IsCancellationRequested && !over)
         {
-            for (long n = First; !stop.IsCancellationRequested; n++)
+            long n = Volatile.Read(ref next); timer.Until(n / (double)fps + which * 0.003);
+            lock (turn)
             {
-                timer.Until(n / (double)fps);
-                double by = Clock.Now - n / (double)fps; if (n > First + fps) lock (jumps) { timed++; late += by; worst = Math.Max(worst, by); }
-                long now = (long)(Clock.Now * fps), came = Volatile.Read(ref back), away = sent - came;
-                if (came > 0) normal = Math.Min(normal, away); // how many frames the encoder always holds
-                // A PC that cannot keep up gets fewer beats. Otherwise they would queue, and pictures would be taken later and later.
-                // ffmpeg still counts on without a gap, so that the encoder does not get extra work. Label puts that right.
-                if (now - n > fps / 10) n = now; else if (came > 0 && away > normal + Math.Max(6, fps / 8)) continue;
-                long skipped = n - First - sent;
-                if (skipped != Skipped) { Skipped = skipped; lock (jumps) jumps.Enqueue((sent, skipped)); }
-                pipe.Write(Line(sent)); pipe.Flush(); sent++;
+                if (over) return; if (n != next) continue; // the other one was here first
+                try { One(pipe, n); } catch (Exception e) { over = true; if (e is not (IOException or ObjectDisposedException)) throw; }
             }
         }
-        catch (IOException) { }
-        catch (ObjectDisposedException) { }
+    }
+    readonly object turn = new(); long next, normal; volatile bool over;
+
+    void One(Stream pipe, long n)
+    {
+        double at = Clock.Now, by = at - n / (double)fps; bool settled = n > First + fps;
+        if (settled) lock (jumps) { timed++; late += by; worst = Math.Max(worst, by); if (by > 0.05) Stumbled(at, by); }
+        long now = (long)(at * fps), came = Volatile.Read(ref back), away = sent - came;
+        if (came > 0) normal = Math.Min(normal, away); // how many frames the encoder always holds
+        // A PC that cannot keep up gets fewer beats. Otherwise they would queue, and pictures would be taken later and later.
+        // ffmpeg still counts on without a gap, so that the encoder does not get extra work. Label puts that right.
+        bool jump = now - n > fps / 10; if (jump) n = now; next = n + 1;
+        if (!jump && came > 0 && away > normal + Math.Max(6, fps / 8)) { if (settled) lock (jumps) Stumbled(at, by); return; }
+        long skipped = n - First - sent;
+        if (skipped != Skipped) { Skipped = skipped; lock (jumps) { jumps.Enqueue((sent, skipped)); if (!settled) told = skipped; } } // what passed while ffmpeg started is no hiccup
+        pipe.Write(Line(sent)); pipe.Flush(); sent++; held = Clock.Now - at;
     }
 
     /// The time a frame really belongs to, given the time ffmpeg counted.

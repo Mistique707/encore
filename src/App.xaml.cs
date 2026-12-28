@@ -1,5 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Interop;
+using System.Windows.Media;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using Drawing = System.Drawing;
@@ -58,6 +60,7 @@ public partial class App : Application
         Log.Write($"Encore {Version} started on {Environment.OSVersion.Version}, {Environment.ProcessorCount} threads");
         apply = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) }; apply.Tick += (_, _) => { apply.Stop(); S.Save(); Task.Run(() => Engine.Apply(S)); };
 
+        RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly; // until the window opens, see ShowWindow
         overlay = new Overlay(); Keys = new Hotkeys(); Engine = new Engine(S);
         Engine.Clipping += extra => Ui(() => { Say(extra > 0 ? $"Clipping, {extra:0} s to go" : "Clipping...", extra + 8); if (extra == 0) Chime(true); });
         Engine.Saved += c => Ui(() =>
@@ -160,17 +163,31 @@ public partial class App : Application
     {
         if (window == null)
         {
+            // The graphics card draws the window, but its driver brings along dozens of threads and a lot of memory. So it is only there
+            // while the window is. The message over games is always drawn without it.
+            RenderOptions.ProcessRenderMode = RenderMode.Default;
             window = new MainWindow(); window.Closing += (_, e) => { if (!quitting && !S.CloseToTray) Quit(); };
             window.Closed += (_, _) =>
             {
                 window = null; if (quitting) return;
+                RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly; _ = GiveBack();
                 if (!S.TrayHintShown) { S.TrayHintShown = true; S.Save(); Balloon("Encore is still running", "It keeps your last moments ready to clip. Right-click this icon to quit."); }
-                // The whole UI is thrown away while you play; give its memory back.
-                Dispatcher.BeginInvoke(() => { GC.Collect(2, GCCollectionMode.Aggressive, true, true); }, DispatcherPriority.ApplicationIdle);
             };
         }
         if (TestInstance) { window.ShowActivated = false; window.ShowInTaskbar = false; window.WindowStartupLocation = WindowStartupLocation.Manual; window.Left = -8000; window.Top = 0; window.Show(); return; }
         window.Show(); if (window.WindowState == WindowState.Minimized) window.WindowState = WindowState.Normal; window.Activate();
+    }
+
+    static int giving;
+    /// Hands back the memory of a page or window that was just closed. Players only let go of their pictures when .NET finalizes them, so once is not enough.
+    internal static async Task GiveBack()
+    {
+        int turn = ++giving; // a newer call takes over
+        for (int i = 0; i < 3; i++)
+        {
+            await Task.Delay(600); if (turn != giving) return;
+            await Task.Run(() => { GC.Collect(2, GCCollectionMode.Aggressive, true, true); GC.WaitForPendingFinalizers(); });
+        }
     }
 
     // ---------------------------------------------------------------- updates

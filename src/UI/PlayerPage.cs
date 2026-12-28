@@ -105,7 +105,7 @@ sealed class PlayerPage : DockPanel
     void Toggle() { if (playing) Pause(); else Play(); }
     void Move(double d) { Pause(); line.Position = Math.Clamp(media.Position.TotalSeconds + d, 0, line.Length); media.Position = TimeSpan.FromSeconds(line.Position); line.InvalidateVisual(); Clock_(); }
 
-    public void Close() { if (closed) return; closed = true; timer.Stop(); media.Stop(); media.Close(); media.Source = null; job?.Cancel(); }
+    public void Close() { if (closed) return; closed = true; timer.Stop(); media.Stop(); media.Close(); media.Source = null; job?.Cancel(); _ = App.GiveBack(); }
     async Task Release() { timer.Stop(); media.Stop(); media.Close(); media.Source = null; await Task.Delay(150); } // the file must be closed before it can be moved
 
     async void Rename(TextBox t)

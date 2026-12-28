@@ -23,7 +23,7 @@ sealed class Recorder
     public event Action? Changed;
 
     /// How evenly pictures are taken, for the log.
-    public string Pace => beat?.Report() ?? "no beat";
+    public string Pace => beat?.Report() ?? "no beat"; public Stumble? TakeStumble() => beat?.TakeStumble();
 
     Thread? thread; volatile Process? proc; volatile Beat? beat; Settings s = new(); IntPtr monitor;
     CancellationTokenSource run = new(); // every run has its own, so one that is slow to end can never carry on beside the next
