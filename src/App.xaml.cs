@@ -232,8 +232,18 @@ public partial class App : Application
     }
     internal void UpdateFound() { updateItem.Text = $"Update to {Updates.Found?.Version}"; updateItem.Visible = Updates.Found != null; window?.ShowUpdateButton(); }
 
-    /// Downloads the update, then hands over to the new version. If that one does not start, the old one comes back.
+    Task? installing; string step = ""; Action<string> tell = _ => { };
+    internal bool Installing => installing != null;
+
+    /// There is only ever one update at a time, because two would get in each other's way. Whoever asks again meanwhile joins the running one.
     internal async Task InstallUpdate(Action<string> progress)
+    {
+        tell = progress; if (installing != null) { progress(step); await installing; return; }
+        try { await (installing = Install(t => tell(step = t))); } catch (Exception e) { Log.Write("update: " + e); throw; } finally { installing = null; }
+    }
+
+    /// Downloads the update, then hands over to the new version. If that one does not start, the old one comes back.
+    async Task Install(Action<string> progress)
     {
         var info = Updates.Found!; List<string> files;
         progress("Checking your files..."); await Task.WhenAny(afterStart); // the previous update may still be tidying up the same folder

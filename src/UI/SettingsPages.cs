@@ -249,12 +249,14 @@ sealed class SettingsPages(MainWindow w)
                 how.Text = "Encore is in a folder it may not change. Download the new version and extract it over this one. Your settings stay."; var page = Ux.Btn("Open the download page", () => App.Open(Updater.Page), "Primary"); page.HorizontalAlignment = HorizontalAlignment.Left; list.Children.Add(how.M(0, 12, 0, 12)); list.Children.Add(page); return;
             }
             how.Text = "Encore restarts by itself, which takes a few seconds. Your settings and clips stay."; Button go = null!;
-            go = Ux.Btn("Update now", async () =>
+            async void Go()
             {
                 go.IsEnabled = false; how.Foreground = Ux.Brush("Muted");
                 try { await app.InstallUpdate(t => how.Text = t); }
-                catch (Exception e) { Log.Write("update: " + e); how.Text = e is System.Net.Http.HttpRequestException or OperationCanceledException ? "The download stopped. Check your connection and try again." : e.Message + (e.Message.EndsWith('.') ? "" : "."); how.Foreground = Ux.Brush("Bad"); go.IsEnabled = true; }
-            }, "Primary"); go.HorizontalAlignment = HorizontalAlignment.Left; list.Children.Add(how.M(0, 12, 0, 12)); list.Children.Add(go);
+                catch (Exception e) { how.Text = e is System.Net.Http.HttpRequestException or OperationCanceledException ? "The download stopped. Check your connection and try again." : e.Message + (e.Message.EndsWith('.') ? "" : "."); how.Foreground = Ux.Brush("Bad"); go.IsEnabled = true; }
+            }
+            go = Ux.Btn("Update now", Go, "Primary"); go.HorizontalAlignment = HorizontalAlignment.Left; list.Children.Add(how.M(0, 12, 0, 12)); list.Children.Add(go);
+            if (app.Installing) Go(); // the page was opened again meanwhile: show how far it is
         }
         check = Ux.Btn("Check now", async () => { check.IsEnabled = false; say.Text = "Checking..."; await Task.Run(u.Check); app.UpdateFound(); check.IsEnabled = true; Show(); });
         Row(p, "Check for updates automatically", "Asks GitHub for the version number. Nothing about you is sent, and nothing installs without your click.", Toggle(S.CheckUpdates, v => S.CheckUpdates = v));

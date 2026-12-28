@@ -3,3 +3,4 @@ On PCs that cannot keep up, sound and picture now stay together. They could be u
 If one processor core is held up for a moment, for example by a driver, a second one now keeps the recording going.
 Encore being held up for a few tenths of a second no longer leaves a gap in the sound.
 If a recording does stutter, encore.log in the "data" folder now says what held it up.
+Clicking "Update" again while an update is downloading shows its progress instead of starting a second one on top of it.
