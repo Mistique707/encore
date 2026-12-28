@@ -19,7 +19,7 @@ sealed class Recorder
     public int Restarts { get; private set; }
     public bool OnDisk => Buffer.ToDisk;
     /// Private memory of the capture process in MB (0 when it is not running).
-    public long CaptureMb { get { try { var p = proc; if (p == null) return 0; p.Refresh(); return p.PrivateMemorySize64 >> 20; } catch { return 0; } } }
+    public string Memory { get { try { if (proc is not { } p) return "off"; p.Refresh(); return $"{Ram.InUse(p.Handle)} MB in RAM, {p.PrivateMemorySize64 >> 20} reserved"; } catch { return "off"; } } }
     public event Action? Changed;
 
     /// How evenly pictures are taken, for the log.
@@ -229,13 +229,18 @@ sealed class Recorder
         Buffer.BeginSession($"{c.Encoder} {w}x{h} {s.Fps} {rate}", beat.Label);
         var pacer = new Thread(() => beat.Run(beats, stop)) { IsBackground = true, Name = "beat" }; pacer.Start();
         using var dog = new Timer(_ => { if (Clock.Now - Volatile.Read(ref last) > 5) { stalled = true; Log.Write("capture stalled, restarting"); Kill(p); } }, null, 1000, 1000);
-        var buf = new byte[188 * 512]; var so = p.StandardOutput.BaseStream; int n; bool announced = false;
+        var buf = new byte[188 * 512]; var so = p.StandardOutput.BaseStream; int n; bool announced = false, settled = false;
         try
         {
             while (!stop.IsCancellationRequested && (n = so.Read(buf, 0, buf.Length)) > 0)
             {
                 Buffer.Write(buf, n);
-                if (announced) { Volatile.Write(ref last, Clock.Now); continue; }
+                if (announced)
+                {
+                    Volatile.Write(ref last, Clock.Now);
+                    if (!settled && Clock.Now > t0 + 5) { settled = true; try { Ram.Release(p.Handle); } catch (InvalidOperationException) { } } // most of ffmpeg is only needed to start
+                    continue;
+                }
                 if (Buffer.Frames - f0 <= 2) continue;
                 announced = true; Volatile.Write(ref last, Clock.Now); Encoder = c.Name;
                 Log.Write($"recording {d.Device} on {d.Gpu} at {w}x{h} {s.Fps}fps {rate / 1e6:F1} Mbps, {c.Name}");

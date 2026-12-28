@@ -49,6 +49,7 @@ sealed class PlayerPage : DockPanel
     readonly MediaElement media = new() { LoadedBehavior = MediaState.Manual, UnloadedBehavior = MediaState.Close, ScrubbingEnabled = true, Stretch = Stretch.Uniform };
     readonly Timeline line = new(); readonly TextBlock time = new() { VerticalAlignment = VerticalAlignment.Center, FontSize = 13 }, note = Ux.Text("", "Sub"), range = Ux.Text("", "Sub");
     readonly Button play; readonly TextBlock playIcon = Ux.Icon("\uE769", 16); readonly StackPanel actions = new() { Orientation = Orientation.Horizontal };
+    internal bool Playing => playing;
     readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(40) }; bool playing, closed; CancellationTokenSource? job;
 
     public PlayerPage(MainWindow window, Clip clip)
@@ -105,7 +106,7 @@ sealed class PlayerPage : DockPanel
     void Toggle() { if (playing) Pause(); else Play(); }
     void Move(double d) { Pause(); line.Position = Math.Clamp(media.Position.TotalSeconds + d, 0, line.Length); media.Position = TimeSpan.FromSeconds(line.Position); line.InvalidateVisual(); Clock_(); }
 
-    public void Close() { if (closed) return; closed = true; timer.Stop(); media.Stop(); media.Close(); media.Source = null; job?.Cancel(); _ = App.GiveBack(); }
+    public void Close() { if (closed) return; closed = true; timer.Stop(); media.Stop(); media.Close(); media.Source = null; job?.Cancel(); _ = app.GiveBack(); }
     async Task Release() { timer.Stop(); media.Stop(); media.Close(); media.Source = null; await Task.Delay(150); } // the file must be closed before it can be moved
 
     async void Rename(TextBox t)

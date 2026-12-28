@@ -5,6 +5,7 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>false</SelfContained>
     <UseWindowsForms>true</UseWindowsForms>
+    <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
@@ -19,5 +20,6 @@
     <Using Remove="System.Drawing" />
     <Using Include="System.IO" />
     <Compile Include="..\src\Core\*.cs" LinkBase="Core" />
+    <Compile Include="..\src\UI\StayBack.cs" LinkBase="UI" />
   </ItemGroup>
 </Project>

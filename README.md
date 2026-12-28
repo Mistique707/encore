@@ -49,6 +49,8 @@ Then run `publish.ps1`. The folder, the zip and `update.json` appear in `dist`.
 | When each frame is captured, and what happens when a PC cannot keep up | `src/Core/Beat.cs` |
 | Why a recording fell behind, for the log | `src/Core/Hiccup.cs` |
 | Rolling video buffer and its memory limit | `src/Core/VideoBuffer.cs` |
+| Handing memory that is no longer needed back to Windows | `src/Core/Ram.cs` |
+| Keeping its windows behind the game when the resolution changes | `src/UI/StayBack.cs` |
 | PC sound and microphone, kept in sync with the video | `src/Core/Audio.cs` |
 | Voice commands | `src/Core/Voice.cs` |
 | Saving clips, pausing, turning off and on | `src/Core/Engine.cs` |
@@ -56,6 +58,6 @@ Then run `publish.ps1`. The folder, the zip and `update.json` appear in `dist`.
 | Discord presence | `src/Core/Discord.cs` |
 | Updates | `src/Core/Updater.cs` |
 
-`tests` has a console program that checks these parts. Its `capture` mode records a flashing, beeping window, and `analyze.py` measures sync, frame pacing and colors of the result. `pace` measures how fresh every captured picture is, and `lost` what a display mode change costs. `hiccup` holds up parts of a recording on purpose and checks what that costs and what the log says.
+`tests` has a console program that checks these parts. Its `capture` mode records a flashing, beeping window, and `analyze.py` measures sync, frame pacing and colors of the result. `pace` measures how fresh every captured picture is, and `lost` what a display mode change costs. `hiccup` holds up parts of a recording on purpose and checks what that costs and what the log says. `ram` checks that handing memory back never costs a picture.
 
 Third-party licenses are in [LICENSES.txt](LICENSES.txt).

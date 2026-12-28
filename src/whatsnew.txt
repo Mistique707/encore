@@ -1,6 +1,7 @@
-Takes about 40 MB less memory while its window is closed, and about 70 MB less once you have watched clips.
-On PCs that cannot keep up, sound and picture now stay together. They could be up to half a second apart.
-If one processor core is held up for a moment, for example by a driver, a second one now keeps the recording going.
-Encore being held up for a few tenths of a second no longer leaves a gap in the sound.
-If a recording does stutter, encore.log in the "data" folder now says what held it up.
+Takes about half as much memory in the background: around 130 MB with 30-second clips in 1080p, recorder included. It was around 260 MB.
+Leaving its window open in the background no longer costs extra memory for long: what the window does not need is handed back after 15 seconds.
+Encore no longer comes to the front by itself when a game changes the resolution, or when your screens have different scaling.
+Also new since 1.2.0: on PCs that cannot keep up, sound and picture stay together, and short hold-ups no longer leave a gap in the sound.
+If one processor core is held up for a moment, for example by a driver, a second one keeps the recording going.
+If a recording does stutter, encore.log in the "data" folder says what held it up.
 Clicking "Update" again while an update is downloading shows its progress instead of starting a second one on top of it.

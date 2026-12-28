@@ -63,7 +63,7 @@ sealed class Engine : IDisposable
     public string Health()
     {
         using var p = System.Diagnostics.Process.GetCurrentProcess();
-        return $"{p.PrivateMemorySize64 >> 20} MB ({GC.GetTotalMemory(false) >> 20} managed), {p.HandleCount} handles, {p.Threads.Count} threads, buffer {Recorder.Buffer.Usage.ramBytes >> 20} MB, capture {Recorder.CaptureMb} MB, {Recorder.Restarts} capture restarts, {Recorder.Pace}{(Hiccup.OnBattery ? ", on battery" : "")}";
+        return $"{Ram.InUse(p.Handle)} MB in RAM, {p.PrivateMemorySize64 >> 20} reserved ({GC.GetTotalMemory(false) >> 20} managed), {p.HandleCount} handles, {p.Threads.Count} threads, buffer {Recorder.Buffer.Usage.ramBytes >> 20} MB, recorder {Recorder.Memory}, {Recorder.Restarts} capture restarts, {Recorder.Pace}{(Hiccup.OnBattery ? ", on battery" : "")}";
     }
 
     /// Stops capture and microphone while the PC is locked or asleep: there is nothing to record, and drivers get to rest.

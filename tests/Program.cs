@@ -3,7 +3,7 @@ using System.Drawing;
 using System.Windows.Forms;
 using Encore;
 
-// Usage: EncoreTests units|games|memory|voice|say|words|discord|discord-real|update|pause|lost|hiccup|beats <minutes>|damaged|slow|handles|stress|soak|pace|capture [args]
+// Usage: EncoreTests units|games|memory|ram <clip folder>|voice|say|words|discord|discord-real|update|pause|lost|hiccup|beats <minutes>|damaged|slow|handles|stress|soak|pace|capture [args]
 // Standing in for ffmpeg on a slow PC (see "slow" below). The plan has lines like "ddagrab 14000": wait that many ms once, or every
 // time with "always" behind it, when the word is in the arguments. Then it runs the real ffmpeg.
 if (Environment.GetEnvironmentVariable("ENCORE_SLOW") is { Length: > 0 } script)
@@ -117,6 +117,23 @@ if (mode == "units")
     Check(GameDetector.NiceName(games[0]) == "VODKA" && GameDetector.NiceName(games[2]) == "Two" && GameDetector.NiceName(Put(@"stuff\balatro.exe")) == "Balatro" && GameDetector.NiceName(Put(@"Games\hue\start.exe")) == "Hue" && GameDetector.NiceName(games[1]) == "Cool Game", "names without any label"); Directory.Delete(box, true);
     foreach (var m in AudioSource.List(false)) Console.WriteLine($"      microphone: {m.Name}{(AudioSource.IsStreamingStandIn(m.Name) ? "  (left alone)" : "")}");
 
+    // ---- memory. 100 MB of buffer in blocks as big as the real ones, and 60 MB of something else that is no longer needed
+    var blocks = Enumerable.Range(0, 400).Select(_ => { var b = new byte[VideoBuffer.BlockSize]; for (int i = 0; i < b.Length; i += 2048) b[i] = 1; return b; }).ToList(); IntPtr rest = System.Runtime.InteropServices.Marshal.AllocHGlobal(60 << 20);
+    for (int i = 0; i < 60 << 20; i += 2048) System.Runtime.InteropServices.Marshal.WriteByte(rest, i, 1); using var self = Process.GetCurrentProcess(); GC.Collect(2, GCCollectionMode.Aggressive, true, true); long inRam = Ram.InUse(self.Handle); Ram.Release(); long left = Ram.InUse(self.Handle), net = GC.GetTotalMemory(false) >> 20;
+    Check(inRam - left >= 55 && left >= net - 5 && left < net + 25, $"memory: what is not needed goes back to Windows, the last moments stay ({inRam} -> {left} MB, {net} of it .NET's)"); GC.KeepAlive(blocks); blocks.Clear(); System.Runtime.InteropServices.Marshal.FreeHGlobal(rest);
+
+    // ---- a game changes the resolution, and with it the scaling of a screen that an Encore window is on
+    bool front = false, early = true; int wide = 0; var ui = new Thread(() =>
+    {
+        var w = new System.Windows.Window { ShowActivated = false, ShowInTaskbar = false, WindowStartupLocation = System.Windows.WindowStartupLocation.Manual, Left = -8000, Top = 0, Width = 400, Height = 300 };
+        w.SourceInitialized += (_, _) => StayBack.Attach(w); w.Activated += (_, _) => front = true; w.Show();
+        var h = new System.Windows.Interop.WindowInteropHelper(w).Handle; wide = Screens.Rescale(h, 192, 800, 600); early = front; w.Dispatcher.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.Background); Screens.SetActiveWindow(h); w.Close();
+    });
+    ui.SetApartmentState(ApartmentState.STA); ui.Start(); ui.Join(); Check(!early && front && wide == 800, $"windows: a new scaling resizes them ({wide} wide), but does not bring them to the front. Opening them still does");
+
+    // ---- words of the speech model
+    var unknown = VoiceListener.UnknownWords("hey encore clip that zqxvyk"); Check(unknown is ["zqxvyk"] && VoiceListener.UnknownWords("hey nova stop clipping start recording save this moment") is [], $"voice: knows its words, and says so when it does not ({string.Join(", ", unknown)})");
+
     // ---- update file
     string Man(string path, string ver = "1.2.3", string sha = "") => $"{{\"version\":\"{ver}\",\"notes\":[\"x\"],\"zipSize\":10,\"files\":{{\"{path}\":{{\"size\":1,\"sha256\":\"{(sha == "" ? new string('a', 64) : sha)}\"}}}}}}";
     bool Good(string j) { try { Updater.Read(System.Text.Encoding.UTF8.GetBytes(j)); return true; } catch (Exception e) when (e is InvalidDataException or System.Text.Json.JsonException) { return false; } }
@@ -145,6 +162,34 @@ else if (mode == "memory")
     Console.WriteLine($"start {Mb()} MB"); double t0 = Clock.Now; var v = new VoiceListener("Encore", says, Sensitivity.Balanced); while (!v.Ready && v.Error == "") Thread.Sleep(10); long loaded = Mb(); Check(loaded < 650, $"voice model loaded in {Clock.Now - t0:F2} s, {loaded} MB");
     var rng = new Random(1); var b = new short[4800]; for (int k = 0; k < 2; k++) { for (int i = 0; i < 600; i++) { for (int j = 0; j < b.Length; j++) b[j] = (short)rng.Next(-6000, 6000); v.Feed(b); Thread.Sleep(9); } Console.WriteLine($"after {(k + 1) * 60}s of constant noise {Mb()} MB, managed {GC.GetTotalMemory(false) / 1_000_000} MB"); }
     v.Dispose(); Console.WriteLine($"voice disposed {Mb()} MB");
+}
+else if (mode == "ram")
+{
+    // Handing memory back while recording must not cost a picture. args: clip folder, "all" = everything at once instead of piece by piece, "game" = keep all processors busy, "say=<wav>" = a spoken clip command
+    var s = new Settings { ClipSeconds = 20, Fps = 60, ClipFolder = Path.GetFullPath(args[1]) }; foreach (var a in args.Skip(2).Where(a => a.StartsWith("Display="))) s.Display = a[8..];
+    using var e = new Engine(s); e.Start(); for (int i = 0; i < 600 && !(e.Recorder.State == RecState.Running && e.Voice?.Ready == true); i++) Thread.Sleep(50); Thread.Sleep(5000);
+    var hidden = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance; var beat = (Beat)typeof(Recorder).GetField("beat", hidden)!.GetValue(e.Recorder)!; var ff = (Process)typeof(Recorder).GetField("proc", hidden)!.GetValue(e.Recorder)!;
+    using var stop = new CancellationTokenSource(); if (args.Contains("game")) for (int i = 0; i < Environment.ProcessorCount; i++) new Thread(() => { double x = 1; while (!stop.IsCancellationRequested) x = Math.Sqrt(x + 1); }) { IsBackground = true, Priority = ThreadPriority.BelowNormal }.Start();
+    var own = Process.GetCurrentProcess(); double slowest = 0; beat.Report();
+    for (int k = 0; k < 8; k++)
+    {
+        var p = k % 2 == 0 ? own : ff; long before = Ram.InUse(p.Handle); double t = Clock.Now; if (p == ff || args.Contains("all")) Ram.Release(p.Handle); else Ram.Release();
+        double took = Clock.Now - t; Thread.Sleep(400); string said = beat.Report(); Thread.Sleep(1600); beat.Report(); slowest = Math.Max(slowest, double.Parse(said.Split("worst ")[1].Split(')')[0]));
+        Console.WriteLine($"      {(p == own ? "Encore  " : "recorder")} {before,4} -> {Ram.InUse(p.Handle),3} MB after 2 s, took {took * 1000:F0} ms: {said}");
+    }
+    stop.Cancel(); Check(slowest < 34, $"handing memory back never holds a picture up for more than {slowest:F0} ms");
+    // Everything has to come back first, but nobody may notice that.
+    string clip = ""; void All() { Ram.Release(); Ram.Release(ff.Handle); Thread.Sleep(300); }
+    double Save() { var done = new TaskCompletionSource<string>(); void Ok(ClipSaved c) => done.TrySetResult(c.Path); e.Saved += Ok; double t = Clock.Now; e.Trigger(t); bool ok = done.Task.Wait(20000); e.Saved -= Ok; if (!ok) return 99; clip = done.Task.Result; return Clock.Now - t; }
+    double usual = Save(); Thread.Sleep(500); usual = Math.Min(usual, Save()); All(); double first = Save(); Check(first < usual + 0.5, $"a clip takes {usual * 1000:F0} ms to save, the first one after that {first * 1000:F0} ms"); Console.WriteLine("clip " + clip);
+    if (args.FirstOrDefault(a => a.StartsWith("say=")) is { } wav)
+    {
+        ((AudioSource)typeof(Engine).GetField("mic", hidden)!.GetValue(e)!).Dispose(); double heard = 0; e.Voice!.Triggered += (_, _) => heard = Clock.Now;
+        var b = File.ReadAllBytes(wav[4..])[44..]; int m = b.Length / 2; var up = new short[(m + 24000) * 3]; var rng = new Random(1); for (int i = 0; i < up.Length; i++) { int j = i / 3 - 8000; up[i] = (short)Math.Clamp((j >= 0 && j < m ? BitConverter.ToInt16(b, j * 2) : 0) + rng.Next(-12, 13), -32768, 32767); }
+        double Say() { heard = 0; double t = Clock.Now; for (int i = 0; i < up.Length; i += 4800) { e.Voice!.Feed(up.AsSpan(i, Math.Min(4800, up.Length - i))); double wait = t + (i + 4800) / 48000.0 - Clock.Now; if (wait > 0) Thread.Sleep((int)(wait * 1000)); } Thread.Sleep(800); return heard == 0 ? 99 : heard - t; }
+        double then = Say(); Thread.Sleep(2500); All(); double now = Say(); Check(now < then + 0.3, $"\"clip that\" is understood after {then:F2} s of speech, the first time after that {now:F2} s"); Thread.Sleep(3000);
+    }
+    Console.WriteLine($"      in use at the end: Encore {Ram.InUse(own.Handle)} MB, recorder {Ram.InUse(ff.Handle)} MB\n      {e.Health()}");
 }
 else if (mode == "again")
 {
@@ -498,4 +543,13 @@ sealed class Ts
         var fill = new byte[184]; while (o.Length < size) { rng.NextBytes(fill); o.Write(Packet(0x100, false, fill)); }
         return o.ToArray();
     }
+}
+
+/// Tells one of the test's own windows that its screen now has another scaling, the way Windows does.
+static class Screens
+{
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr SendMessageW(IntPtr h, int m, IntPtr w, int[] rect);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, int[] rect);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern IntPtr SetActiveWindow(IntPtr h);
+    public static int Rescale(IntPtr h, int dpi, int w, int ht) { var r = new int[4]; GetWindowRect(h, r); SendMessageW(h, 0x2E0, dpi | dpi << 16, new[] { r[0], r[1], r[0] + w, r[1] + ht }); GetWindowRect(h, r); return r[2] - r[0]; }
 }

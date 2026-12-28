@@ -167,9 +167,10 @@ public partial class App : Application
             // while the window is. The message over games is always drawn without it.
             RenderOptions.ProcessRenderMode = RenderMode.Default;
             window = new MainWindow(); window.Closing += (_, e) => { if (!quitting && !S.CloseToTray) Quit(); };
+            window.Activated += (_, _) => leaving++; window.Deactivated += (_, _) => Rest(15);
             window.Closed += (_, _) =>
             {
-                window = null; if (quitting) return;
+                window = null; leaving++; if (quitting) return;
                 RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly; _ = GiveBack();
                 if (!S.TrayHintShown) { S.TrayHintShown = true; S.Save(); Balloon("Encore is still running", "It keeps your last moments ready to clip. Right-click this icon to quit."); }
             };
@@ -178,9 +179,9 @@ public partial class App : Application
         window.Show(); if (window.WindowState == WindowState.Minimized) window.WindowState = WindowState.Normal; window.Activate();
     }
 
-    static int giving;
+    int giving, leaving;
     /// Hands back the memory of a page or window that was just closed. Players only let go of their pictures when .NET finalizes them, so once is not enough.
-    internal static async Task GiveBack()
+    internal async Task GiveBack()
     {
         int turn = ++giving; // a newer call takes over
         for (int i = 0; i < 3; i++)
@@ -188,6 +189,15 @@ public partial class App : Application
             await Task.Delay(600); if (turn != giving) return;
             await Task.Run(() => { GC.Collect(2, GCCollectionMode.Aggressive, true, true); GC.WaitForPendingFinalizers(); });
         }
+        if (window is not { InUse: true }) await Task.Run(Ram.Release);
+    }
+
+    /// The same once Encore has only been running in the background for a while, unless someone comes back to its window.
+    async void Rest(int seconds)
+    {
+        int turn = ++leaving; await Task.Delay(seconds * 1000);
+        while (turn == leaving && Engine.Voice is { Ready: false, Error: "" }) await Task.Delay(1000); // the speech model is still loading
+        if (turn == leaving && !quitting && window is not { InUse: true }) await GiveBack();
     }
 
     // ---------------------------------------------------------------- updates
@@ -201,7 +211,7 @@ public partial class App : Application
 
     async Task AfterStart(Task engineStarted)
     {
-        await engineStarted; await Task.Delay(2000);
+        Rest(15); await engineStarted; await Task.Delay(2000);
         if (Program.Has("--updated"))
         {
             // Tell the old version, which is still watching, that this one works.

@@ -26,7 +26,7 @@ sealed class MainWindow : Window
         Title = "Encore"; Width = 1180; Height = 780; MinWidth = 860; MinHeight = 560; WindowStartupLocation = WindowStartupLocation.CenterScreen;
         Background = Ux.Brush("Bg"); Foreground = Ux.Brush("Text"); FontFamily = Ux.Res<FontFamily>("Body"); FontSize = 14; UseLayoutRounding = true;
         Icon = BitmapFrame.Create(new Uri("pack://application:,,,/encore.ico"));
-        SourceInitialized += (_, _) => { int on = 1; DwmSetWindowAttribute(new WindowInteropHelper(this).Handle, 20, ref on, 4); };
+        SourceInitialized += (_, _) => { int on = 1; DwmSetWindowAttribute(new WindowInteropHelper(this).Handle, 20, ref on, 4); StayBack.Attach(this); };
 
         var icons = BitmapDecoder.Create(new Uri("pack://application:,,,/encore.ico"), BitmapCreateOptions.None, BitmapCacheOption.OnLoad).Frames;
         var logo = new Image { Source = icons.OrderBy(f => f.PixelWidth).First(f => f.PixelWidth >= 64), Width = 28, Height = 28 }; RenderOptions.SetBitmapScalingMode(logo, BitmapScalingMode.HighQuality);
@@ -64,6 +64,8 @@ sealed class MainWindow : Window
 
     void Leave() { OnTick = null; E.TestVoice = false; E.VoiceHeard = null; (page.Content as PlayerPage)?.Close(); }
     void Go(Func<UIElement> make) { Leave(); current = make; page.Content = make(); }
+    /// Someone is using the window, or watching a clip in it.
+    internal bool InUse => IsActive || page.Content is PlayerPage { Playing: true };
     internal void RefreshPage() { if (page.Content is not PlayerPage) Go(current); }
 
     internal void ShowUpdateButton() { var u = app.Updates.Found; update.Visibility = u == null ? Visibility.Collapsed : Visibility.Visible; if (u != null) ((TextBlock)((StackPanel)update.Content).Children[1]).Text = $"Update to {u.Version}"; }

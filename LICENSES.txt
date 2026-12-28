@@ -7,7 +7,7 @@ FFmpeg n8.0 (engine folder)
   Source code: https://github.com/FFmpeg/FFmpeg (commit d1f31a829d) and the build scripts at the address above.
   Encore runs ffmpeg.exe as a separate program.
 
-Vosk 0.3.38 speech recognition, and the vosk-model-small-en-us-0.15 model (voice folder)
+Vosk 0.3.38 speech recognition, and the vosk-model-small-en-us-0.15 model (voice folder; its graph/Gr.fst is shortened to the word list)
   Apache License 2.0. https://github.com/alphacep/vosk-api  https://www.apache.org/licenses/LICENSE-2.0
 
 NAudio 2.2.1

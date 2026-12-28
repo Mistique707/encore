@@ -93,6 +93,7 @@ sealed class Overlay : Window
             SetWindowLongW(h, -20, GetWindowLongW(h, -20) | 0x08000000 | 0x20 | 0x80); // no-activate, transparent to input, tool window
             SetWindowDisplayAffinity(h, 0x11);                                           // exclude from capture
             ((HwndSource)PresentationSource.FromVisual(this)).CompositionTarget.RenderMode = RenderMode.SoftwareOnly; // see App.ShowWindow
+            StayBack.Attach(this);
         };
     }
 

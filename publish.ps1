@@ -18,6 +18,29 @@ $path = [Text.Encoding]::UTF8.GetBytes('app\Encore.dll'); [Array]::Copy($path, 0
 New-Item -ItemType Directory -Force "$out\engine" | Out-Null
 Copy-Item "$root\vendor\ffmpeg\*" "$out\engine"
 Copy-Item "$root\vendor\voice" "$out\voice" -Recurse -Force
+# The speech model comes with statistics about whole English sentences. Encore only listens for set phrases, which it describes itself, so all it
+# needs from that file is the list of words. This saves 20 MB on disk and 40 MB of RAM. The format is OpenFst's: a header, two equal word lists, the graph.
+Add-Type -TypeDefinition @'
+using System; using System.IO; using System.Text;
+public static class SpeechGraph
+{
+    const int Magic = 2125659606;
+    public static byte[] WordsOnly(byte[] all)
+    {
+        var r = new BinaryReader(new MemoryStream(all)); Action skip = () => r.ReadBytes(r.ReadInt32()); int from = 0, to = 0;
+        if (r.ReadInt32() != Magic) throw new InvalidDataException("unknown speech model"); skip(); skip(); r.ReadInt32(); int lists = r.ReadInt32(); r.ReadBytes(32);
+        for (int k = 1; k <= 2; k++)
+        {
+            if ((lists & k) == 0) throw new InvalidDataException("no word list in the speech model");
+            from = (int)r.BaseStream.Position; r.ReadInt32(); skip(); r.ReadInt64(); for (long n = r.ReadInt64(); n > 0; n--) { skip(); r.ReadInt64(); } to = (int)r.BaseStream.Position;
+        }
+        var m = new MemoryStream(); var w = new BinaryWriter(m); w.Write(Magic); foreach (var s in new[] { "vector", "standard" }) { w.Write(s.Length); w.Write(Encoding.ASCII.GetBytes(s)); }
+        w.Write(2); w.Write(2); w.Write(3L); w.Write(0L); w.Write(1L); w.Write(0L); w.Write(all, from, to - from); w.Write(0f); w.Write(0L); // a graph with one state and nothing in it
+        return m.ToArray();
+    }
+}
+'@
+$graph = "$out\voice\graph\Gr.fst"; [IO.File]::WriteAllBytes($graph, [SpeechGraph]::WordsOnly([IO.File]::ReadAllBytes($graph)))
 Copy-Item "$root\README.txt", "$root\LICENSES.txt" $out
 if ($NoZip) { return }
 
